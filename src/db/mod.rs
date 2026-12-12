@@ -18,14 +18,11 @@ pub fn create_db(path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
     set_pragmas(&conn)?;
     schema::create_all_tables(&conn)?;
-    queries::merge_duplicate_conversations(&conn)?;
     Ok(conn)
 }
 
 pub fn open_existing(path: &Path) -> anyhow::Result<Connection> {
-    let conn = Connection::open(path)?;
-    set_pragmas(&conn)?;
-    schema::create_all_tables(&conn)?;
+    let conn = create_db(path)?;
     queries::merge_duplicate_conversations(&conn)?;
     Ok(conn)
 }
@@ -34,8 +31,7 @@ pub fn drop_and_recreate(path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
     set_pragmas(&conn)?;
     schema::drop_all_tables(&conn)?;
-    schema::create_all_tables(&conn)?;
-    queries::merge_duplicate_conversations(&conn)?;
+    schema::create_tables_for_full_import(&conn)?;
     Ok(conn)
 }
 

@@ -1,3 +1,4 @@
+use imessage_database::tables::table::get_connection;
 use std::fs;
 use std::path::PathBuf;
 
@@ -12,107 +13,83 @@ pub fn run_import(force_full: bool) -> anyhow::Result<()> {
     let source_path = PathBuf::from(&home).join("Library/Messages/chat.db");
     eprintln!("Source: {:?}", source_path);
 
+    // One read-only snapshot includes committed WAL rows and keeps attachment joins consistent.
+    let mut source = get_connection(&source_path).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let snapshot = source.transaction()?;
+    snapshot.prepare("SELECT ROWID FROM message")?;
+
     let data_dir = PathBuf::from("data");
     fs::create_dir_all(&data_dir)?;
-    let source_copy = data_dir.join("source_chat.db");
-
-    eprintln!("Copying source database...");
-    fs::copy(&source_path, &source_copy)?;
-
     let port_path = data_dir.join("imessage.db");
 
-    let needs_full = if force_full {
+    let existing = if force_full {
         eprintln!("Full reimport requested via --full flag.");
-        true
+        None
     } else if !port_path.exists() {
         eprintln!("No existing database found. Running full import.");
-        true
+        None
     } else {
-        let conn = db::open_existing(&port_path)?;
+        let conn = db::create_db(&port_path)?;
         if db::has_current_schema(&conn) {
-            false
+            Some(conn)
         } else {
             eprintln!(
                 "Schema outdated (missing attachment unique constraint). Running full import."
             );
-            true
+            None
         }
     };
 
-    if needs_full {
-        run_full_import(&source_copy, &port_path)
+    let (mut port_db, since_rowid, mode) = if let Some(conn) = existing {
+        let high_water = db::get_high_water_mark(&conn);
+        eprintln!("=== Incremental Import (messages after ROWID {high_water}) ===");
+        (conn, Some(high_water), "Incremental")
     } else {
-        run_incremental_import(&source_copy, &port_path)
-    }
-}
+        eprintln!("=== Full Import ===");
+        (db::drop_and_recreate(&port_path)?, None, "Full")
+    };
 
-fn run_full_import(source_copy: &PathBuf, port_path: &PathBuf) -> anyhow::Result<()> {
-    eprintln!("=== Full Import ===");
-    let mut port_db = db::drop_and_recreate(port_path)?;
+    let rebuild_fts = since_rowid.is_none() || db::schema::fts_needs_rebuild(&port_db)?;
+    if !rebuild_fts {
+        db::schema::enable_incremental_fts(&port_db)?;
+    }
 
     let contacts_map = contacts::resolve_contacts();
     eprintln!("Resolved {} contacts", contacts_map.len());
 
-    match messages::import_messages(source_copy, &mut port_db, contacts_map, None) {
-        Ok(count) => eprintln!("Imported {count} messages"),
-        Err(e) => {
-            eprintln!("Message import failed: {:?}", e);
-            return Err(anyhow::anyhow!("message import failed"));
-        }
+    let message_count =
+        messages::import_messages(&snapshot, &mut port_db, contacts_map, since_rowid)
+            .map_err(|_| anyhow::anyhow!("message import failed"))?;
+    eprintln!("Imported {message_count} messages");
+
+    let count = attachments::import_attachments(&snapshot, &mut port_db, since_rowid)
+        .map_err(|_| anyhow::anyhow!("attachment import failed"))?;
+    snapshot.commit()?;
+    eprintln!("Imported {count} attachments");
+
+    if since_rowid.is_none() {
+        eprintln!("Building message indexes...");
+        db::schema::create_message_indexes(&port_db)?;
+    }
+    if rebuild_fts {
+        eprintln!("Building search index...");
+        port_db.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
+            [],
+        )?;
     }
 
-    match attachments::import_attachments(source_copy, &mut port_db, None) {
-        Ok(count) => eprintln!("Imported {count} attachments"),
-        Err(e) => {
-            eprintln!("Attachment import failed: {:?}", e);
-            return Err(anyhow::anyhow!("attachment import failed"));
-        }
+    // The merge picks the latest name and photo before it computes final counts.
+    if message_count > 0 {
+        port_db.execute(
+            "UPDATE conversations SET last_message_date = (
+                 SELECT MAX(date_unix) FROM messages WHERE conversation_id = conversations.id
+             )",
+            [],
+        )?;
     }
-
     db::queries::merge_duplicate_conversations(&port_db)?;
 
-    eprintln!("Full import completed successfully.");
-    Ok(())
-}
-
-fn run_incremental_import(source_copy: &PathBuf, port_path: &PathBuf) -> anyhow::Result<()> {
-    let mut port_db = db::open_existing(port_path)?;
-    let high_water = db::get_high_water_mark(&port_db);
-    eprintln!("=== Incremental Import (messages after ROWID {high_water}) ===");
-
-    let contacts_map = contacts::resolve_contacts();
-    eprintln!("Resolved {} contacts", contacts_map.len());
-
-    match messages::import_messages(source_copy, &mut port_db, contacts_map, Some(high_water)) {
-        Ok(count) => {
-            if count == 0 {
-                eprintln!("No new messages found.");
-            } else {
-                eprintln!("Imported {count} new messages");
-            }
-        }
-        Err(e) => {
-            eprintln!("Message import failed: {:?}", e);
-            return Err(anyhow::anyhow!("message import failed"));
-        }
-    }
-
-    match attachments::import_attachments(source_copy, &mut port_db, Some(high_water)) {
-        Ok(count) => {
-            if count == 0 {
-                eprintln!("No new attachments found.");
-            } else {
-                eprintln!("Imported {count} new attachments");
-            }
-        }
-        Err(e) => {
-            eprintln!("Attachment import failed: {:?}", e);
-            return Err(anyhow::anyhow!("attachment import failed"));
-        }
-    }
-
-    db::queries::merge_duplicate_conversations(&port_db)?;
-
-    eprintln!("Incremental import completed successfully.");
+    eprintln!("{mode} import completed successfully.");
     Ok(())
 }

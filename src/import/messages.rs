@@ -1,18 +1,25 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
-
+use crabstep::{
+    deserializer::{
+        constants::END, header::validate_header, number::read_unsigned_int, string::read_string,
+    },
+    TypedStreamDeserializer,
+};
 use imessage_database::{
     tables::{
         chat::Chat,
         chat_handle::ChatToHandle,
         handle::Handle,
         messages::Message,
-        table::{get_connection, Cacheable, Table},
+        table::{Cacheable, Table},
     },
-    util::query_context::QueryContext,
+    util::{
+        query_context::QueryContext,
+        typedstream::{as_ns_dictionary, as_nsstring, as_signed_integer, as_type_length_pair},
+    },
 };
 use indicatif::{ProgressBar, ProgressStyle};
-use rusqlite::Connection;
+use rusqlite::{params_from_iter, Connection, Statement};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::import::contacts::ContactInfo;
@@ -43,171 +50,76 @@ struct MessageRow {
 ///
 /// Returns the number of messages imported.
 pub fn import_messages(
-    source_db: &Path,
+    source_conn: &Connection,
     port_db: &mut Connection,
     contacts_map: HashMap<String, ContactInfo>,
     since_rowid: Option<i64>,
 ) -> Result<u64> {
-    let source_conn = get_connection(source_db).map_err(|_| Error)?;
-
     eprintln!("Importing contacts...");
-    let (handle_ids, handle_id_map) = import_contacts(&source_conn, port_db, &contacts_map)?;
+    let (handle_ids, handle_id_map) = import_contacts(source_conn, port_db, &contacts_map)?;
     eprintln!("Imported {} unique contacts", handle_ids.len());
 
     eprintln!("Caching chat participants...");
-    let participant_map = ChatToHandle::cache(&source_conn).map_err(|_| Error)?;
+    let participant_map = ChatToHandle::cache(source_conn).map_err(|_| Error)?;
     eprintln!("Cached {} chat participants", participant_map.len());
 
     eprintln!("Importing conversations...");
-    import_conversations(port_db, &participant_map, &handle_id_map, &source_conn)?;
+    import_conversations(port_db, &participant_map, &handle_id_map, source_conn)?;
     eprintln!("Importing group photos...");
-    import_group_photos(port_db, &source_conn)?;
+    import_group_photos(port_db, source_conn)?;
     eprintln!("Importing conversation participants...");
     import_conversation_participants(port_db, &participant_map, &handle_ids, &handle_id_map)?;
 
-    let conversation_id_map = build_conversation_id_map(port_db)?;
-
-    let count = match since_rowid {
-        Some(hwm) => import_messages_incremental(
-            &source_conn,
-            port_db,
-            &handle_id_map,
-            &conversation_id_map,
-            hwm,
-        )?,
-        None => import_messages_full(&source_conn, port_db, &handle_id_map, &conversation_id_map)?,
-    };
-
-    port_db
-        .execute(
-            "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
-            [],
-        )
-        .map_err(|_| Error)?;
-
-    port_db
-        .execute(
-            "UPDATE conversations
-             SET message_count = (
-                 SELECT COUNT(*)
-                 FROM messages
-                 WHERE messages.conversation_id = conversations.id
-                   AND messages.is_reaction = FALSE
-             ),
-             last_message_date = (
-                 SELECT MAX(date_unix) FROM messages WHERE messages.conversation_id = conversations.id
-             )",
-            [],
-        )
-        .map_err(|_| Error)?;
-
-    Ok(count)
-}
-
-fn import_messages_full(
-    source_conn: &Connection,
-    port_db: &mut Connection,
-    handle_id_map: &HashMap<i64, i64>,
-    conversation_id_map: &HashMap<i64, i64>,
-) -> Result<u64> {
     let context = QueryContext::default();
-    let total = Message::get_count(source_conn, &context).map_err(|_| Error)?;
-    eprintln!("Importing {} messages...", total);
-    let progress = ProgressBar::new(total.max(0) as u64);
-    progress.set_style(
-        ProgressStyle::with_template("{bar:40.cyan/blue} {pos}/{len} {msg}")
-            .unwrap_or_else(|_| ProgressStyle::default_bar()),
-    );
-
-    let mut statement = Message::stream_rows(source_conn, &context).map_err(|_| Error)?;
-    let rows = statement
-        .query_map([], |row| Ok(Message::from_row(row)))
-        .map_err(|_| Error)?;
-
-    let mut batch: Vec<MessageRow> = Vec::with_capacity(5000);
-    let mut count: u64 = 0;
-    for message_result in rows {
-        let mut message = Message::extract(message_result).map_err(|_| Error)?;
-        progress.inc(1);
-
-        if let Some(msg_row) = process_message(
-            &mut message,
-            source_conn,
-            handle_id_map,
-            conversation_id_map,
-        ) {
-            batch.push(msg_row);
-            count += 1;
-        }
-
-        if batch.len() >= 5000 {
-            insert_message_batch(port_db, &batch)?;
-            batch.clear();
-        }
-    }
-
-    if !batch.is_empty() {
-        insert_message_batch(port_db, &batch)?;
-    }
-
-    progress.finish();
-    Ok(count)
-}
-
-fn import_messages_incremental(
-    source_conn: &Connection,
-    port_db: &mut Connection,
-    handle_id_map: &HashMap<i64, i64>,
-    conversation_id_map: &HashMap<i64, i64>,
-    since_rowid: i64,
-) -> Result<u64> {
-    let total: i64 = source_conn
-        .query_row(
-            "SELECT COUNT(*) FROM message WHERE ROWID > ?1",
-            [since_rowid],
-            |row| row.get(0),
-        )
-        .map_err(|_| Error)?;
-
+    let total = match since_rowid {
+        Some(hwm) => source_conn
+            .query_row(
+                "SELECT COUNT(*) FROM message WHERE ROWID > ?1",
+                [hwm],
+                |row| row.get(0),
+            )
+            .map_err(|_| Error)?,
+        None => Message::get_count(source_conn, &context).map_err(|_| Error)?,
+    };
     if total == 0 {
         return Ok(0);
     }
 
-    eprintln!("Found {} new messages (ROWID > {})...", total, since_rowid);
+    let conversation_id_map = build_conversation_id_map(port_db)?;
+    eprintln!("Importing {total} messages...");
     let progress = ProgressBar::new(total as u64);
     progress.set_style(
         ProgressStyle::with_template("{bar:40.cyan/blue} {pos}/{len} {msg}")
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
     );
 
-    let context = QueryContext::default();
-    let mut statement = Message::stream_rows(source_conn, &context).map_err(|_| Error)?;
+    let mut statement = prepare_message_query(source_conn, since_rowid.is_some())?;
+    let body_index = statement.column_count() - 1;
     let rows = statement
-        .query_map([], |row| Ok(Message::from_row(row)))
+        .query_map(params_from_iter(since_rowid), |row| {
+            let message = Message::from_row(row)?;
+            let body = row.get_ref(body_index)?.as_blob().ok();
+            Ok(process_message(
+                message,
+                body,
+                source_conn,
+                &handle_id_map,
+                &conversation_id_map,
+            ))
+        })
         .map_err(|_| Error)?;
 
-    let mut batch: Vec<MessageRow> = Vec::with_capacity(5000);
-    let mut count: u64 = 0;
-    for message_result in rows {
-        let mut message = Message::extract(message_result).map_err(|_| Error)?;
-
-        if (message.rowid as i64) <= since_rowid {
-            continue;
-        }
-
+    let batch_size = if since_rowid.is_some() { 5_000 } else { 50_000 };
+    let mut batch = Vec::with_capacity(batch_size.min(total as usize));
+    let mut count = 0;
+    for result in rows {
         progress.inc(1);
-
-        if let Some(msg_row) = process_message(
-            &mut message,
-            source_conn,
-            handle_id_map,
-            conversation_id_map,
-        ) {
-            batch.push(msg_row);
+        if let Some(row) = result.map_err(|_| Error)? {
+            batch.push(row);
             count += 1;
         }
 
-        if batch.len() >= 5000 {
+        if batch.len() == batch_size {
             insert_message_batch(port_db, &batch)?;
             batch.clear();
         }
@@ -221,19 +133,66 @@ fn import_messages_incremental(
     Ok(count)
 }
 
+fn prepare_message_query(source_conn: &Connection, is_incremental: bool) -> Result<Statement<'_>> {
+    let statement = Message::get(source_conn).map_err(|_| Error)?;
+    let sql = statement.expanded_sql().ok_or(Error)?;
+    let projection = sql
+        .trim()
+        .trim_end_matches(';')
+        .strip_prefix("SELECT")
+        .ok_or(Error)?;
+
+    // Keep the decoder's column order, but let SQLite discard the unused reply-count subquery.
+    let columns = statement
+        .column_names()
+        .into_iter()
+        .map(|name| match name {
+            "num_replies" => "0 AS num_replies".to_string(),
+            _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let range = if is_incremental {
+        "WHERE ROWID > ?1 ORDER BY ROWID"
+    } else {
+        "ORDER BY date"
+    };
+
+    // Older schemas lack some of these fields. Payloads need the library's URL preview detection.
+    let column = |name: &str| match source_conn.column_exists(None, "message", name) {
+        Ok(true) => Ok(format!("m.{name}")),
+        Ok(false) => Ok("NULL".to_string()),
+        Err(_) => Err(Error),
+    };
+    let query = format!(
+        "SELECT {columns}, import_body FROM (
+             SELECT CASE WHEN {payload} IS NULL AND COALESCE({retracted}, 0) = 0
+                         THEN {body} END AS import_body, {projection}
+         ) {range}",
+        payload = column("payload_data")?,
+        retracted = column("date_retracted")?,
+        body = column("attributedBody")?,
+    );
+    source_conn.prepare(&query).map_err(|err| {
+        eprintln!("Failed to prepare message query: {err}");
+        Error
+    })
+}
+
 fn process_message(
-    message: &mut Message,
+    mut message: Message,
+    body: Option<&[u8]>,
     source_conn: &Connection,
     handle_id_map: &HashMap<i64, i64>,
     conversation_id_map: &HashMap<i64, i64>,
 ) -> Option<MessageRow> {
-    let decoded = match message.generate_text(source_conn) {
-        Ok(text) => Some(strip_apple_replacements(text)),
-        Err(_) => message.text.as_deref().map(strip_apple_replacements),
-    };
-
     let chat_id = message.chat_id? as i64;
     let conversation_id = resolve_conversation_id(chat_id, conversation_id_map);
+
+    decode_message_text(&mut message, body, source_conn);
+    if let Some(text) = &mut message.text {
+        text.retain(|c| c != '\u{FFFC}' && c != '\u{FFFD}');
+    }
 
     let sender_id = message
         .handle_id
@@ -242,6 +201,8 @@ fn process_message(
 
     let date_unix = message.date / 1_000_000_000 + 978_307_200;
     let is_from_me = message.is_from_me();
+    let is_edited = message.is_edited();
+    let has_attachments = message.has_attachments();
     let reaction_type = message.associated_message_type.map(i64::from);
     let is_reaction = reaction_type
         .map(|kind| (1000..=3999).contains(&kind))
@@ -249,24 +210,91 @@ fn process_message(
 
     Some(MessageRow {
         apple_message_id: message.rowid as i64,
-        guid: message.guid.clone(),
+        guid: message.guid,
         conversation_id,
         sender_id,
         is_from_me,
-        body: decoded,
+        body: message.text,
         date_unix,
-        service: message.service.clone(),
+        service: message.service,
         is_reaction,
         reaction_type,
         associated_message_guid: normalize_associated_guid(
             message.associated_message_guid.as_deref(),
         ),
-        reaction_emoji: message.associated_message_emoji.clone(),
-        thread_originator_guid: message.thread_originator_guid.clone(),
-        is_edited: message.is_edited(),
-        has_attachments: message.has_attachments(),
-        balloon_bundle_id: message.balloon_bundle_id.clone(),
+        reaction_emoji: message.associated_message_emoji,
+        thread_originator_guid: message.thread_originator_guid,
+        is_edited,
+        has_attachments,
+        balloon_bundle_id: message.balloon_bundle_id,
     })
+}
+
+fn decode_message_text(message: &mut Message, body: Option<&[u8]>, source_conn: &Connection) {
+    if !message.is_edited() && !message.has_attachments() && message.balloon_bundle_id.is_none() {
+        if let Some(text) = body.and_then(attributed_text) {
+            message.text = Some(text);
+            return;
+        }
+    }
+    let _ = message.generate_text(source_conn);
+}
+
+fn attributed_text(body: &[u8]) -> Option<String> {
+    let header = validate_header(body).ok()?;
+    let root = body
+        .get(header.bytes_consumed..)?
+        .strip_prefix(b"\x84\x01@\x84\x84\x84")?;
+    if let Some(text) = single_part_text(root) {
+        return Some(text.to_owned());
+    }
+
+    if !matches!(
+        read_string(root).ok()?.value,
+        "NSAttributedString" | "NSMutableAttributedString"
+    ) || body.last() != Some(&END)
+    {
+        return None;
+    }
+
+    // The first NSString holds the entire text, not just the first formatting range.
+    // Require a valid range and dictionary before preferring it over the database text.
+    let mut decoder = TypedStreamDeserializer::new(body);
+    let mut properties = decoder.iter_root().ok()?;
+    let mut string = properties.next()?;
+    let text = as_nsstring(&mut string)?;
+    as_type_length_pair(&mut properties.next()?)?;
+    let mut attributes = properties.next()?;
+    let dict = as_ns_dictionary(&mut attributes)?;
+    let count = usize::try_from(as_signed_integer(&dict.next()?)?).ok()?;
+    for _ in 0..count {
+        as_nsstring(&mut dict.next()?)?;
+        dict.next()?;
+    }
+    Some(text.to_owned())
+}
+
+fn single_part_text(root: &[u8]) -> Option<&str> {
+    // Exact NSArchiver layout: one NSString and one range with just message part 0.
+    // The string length counts UTF-8 bytes; the range length counts UTF-16 code units.
+    const STRING: &[u8] = b"\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\
+                            \x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+";
+    const RANGE: &[u8] = b"\x86\x84\x02iI\x01";
+    const PART_ZERO: &[u8] = b"\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x01\
+                               \x92\x84\x96\x96\x1d__kIMMessagePartAttributeName\x86\
+                               \x92\x84\x84\x84\x08NSNumber\x00\x84\x84\x07NSValue\x00\
+                               \x94\x84\x01*\x84\x99\x99\x00\x86\x86\x86";
+
+    let string = root.strip_prefix(STRING)?;
+    let text = read_string(string).ok()?;
+    let range = string.get(text.bytes_consumed..)?.strip_prefix(RANGE)?;
+    let length = read_unsigned_int(range).ok()?;
+    if range.get(length.bytes_consumed..)? != PART_ZERO
+        || length.value != text.value.encode_utf16().count() as u64
+    {
+        return None;
+    }
+    Some(text.value)
 }
 
 fn build_conversation_id_map(port_db: &Connection) -> Result<HashMap<i64, i64>> {
@@ -642,12 +670,6 @@ fn lookup_contact_info<'a>(
     };
 
     contacts_map.get(&normalized)
-}
-
-fn strip_apple_replacements(text: &str) -> String {
-    text.chars()
-        .filter(|c| *c != '\u{FFFC}' && *c != '\u{FFFD}')
-        .collect()
 }
 
 fn get_contact_id_by_handle(conn: &Connection, handle: &str) -> Result<i64> {

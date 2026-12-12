@@ -84,18 +84,56 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     body, content='messages', content_rowid='id', tokenize='trigram'
 );";
 
-pub const CREATE_INDEXES: &[&str] = &[
-    "CREATE INDEX IF NOT EXISTS idx_messages_conversation_date ON messages(conversation_id, date_unix DESC)",
+const CREATE_MESSAGE_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_messages_conversation_date ON messages(conversation_id, date_unix DESC, is_reaction)",
     "CREATE INDEX IF NOT EXISTS idx_messages_conv_sender ON messages(conversation_id, is_from_me, sender_id)",
     "CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_id)",
     "CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_unix DESC)",
     "CREATE INDEX IF NOT EXISTS idx_messages_reaction_target ON messages(conversation_id, associated_message_guid, date_unix, id) WHERE is_reaction = TRUE",
+];
+
+const CREATE_OTHER_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id)",
     "CREATE INDEX IF NOT EXISTS idx_attachments_mime ON attachments(mime_type)",
     "CREATE INDEX IF NOT EXISTS idx_contacts_handle ON contacts(handle)",
 ];
 
 pub fn create_all_tables(conn: &Connection) -> rusqlite::Result<()> {
+    create_tables_for_full_import(conn)?;
+    create_message_indexes(conn)
+}
+
+pub fn create_message_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    for idx in CREATE_MESSAGE_INDEXES {
+        conn.execute_batch(idx)?;
+    }
+    Ok(())
+}
+
+pub fn fts_needs_rebuild(conn: &Connection) -> rusqlite::Result<bool> {
+    // An interrupted bulk load can leave committed rows unindexed. The external-content
+    // table itself reads from messages; docsize tracks the rows FTS5 actually indexed.
+    conn.query_row(
+        "SELECT (SELECT MAX(id) FROM messages) IS NOT (SELECT MAX(id) FROM messages_fts_docsize)",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub fn enable_incremental_fts(conn: &Connection) -> rusqlite::Result<()> {
+    // REPLACE fires delete triggers only with recursive_triggers enabled.
+    conn.execute_batch(
+        "PRAGMA recursive_triggers = ON;
+         CREATE TEMP TRIGGER messages_fts_delete AFTER DELETE ON main.messages BEGIN
+             INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.id, old.body);
+         END;
+         CREATE TEMP TRIGGER messages_fts_insert AFTER INSERT ON main.messages BEGIN
+             INSERT INTO messages_fts(rowid, body) VALUES(new.id, new.body);
+         END;",
+    )
+}
+
+pub fn create_tables_for_full_import(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_CONTACTS)?;
     conn.execute_batch(CREATE_CONVERSATIONS)?;
     conn.execute_batch(CREATE_CONVERSATION_PARTICIPANTS)?;
@@ -105,7 +143,7 @@ pub fn create_all_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(CREATE_MESSAGES_FTS)?;
     ensure_column(conn, "messages", "associated_message_guid", "TEXT")?;
     ensure_column(conn, "messages", "reaction_emoji", "TEXT")?;
-    for idx in CREATE_INDEXES {
+    for idx in CREATE_OTHER_INDEXES {
         conn.execute_batch(idx)?;
     }
     Ok(())

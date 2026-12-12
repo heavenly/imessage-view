@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 imessage-database = "3.3.2"
+crabstep = "0.3.2"
 rusqlite = { version = "=0.38.0", features = ["bundled"] }
 axum = "0.8"
 askama = "0.15"

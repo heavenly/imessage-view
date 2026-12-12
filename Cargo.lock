@@ -810,6 +810,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "crabstep",
  "glob",
  "image",
  "imessage-database",

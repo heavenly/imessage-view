@@ -27,6 +27,7 @@ pub struct MessageAttachment {
     pub transfer_name: Option<String>,
     pub total_bytes: Option<i64>,
     pub is_sticker: bool,
+    pub file_exists: bool,
 }
 
 impl MessageAttachment {
@@ -469,10 +470,9 @@ pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
 pub fn get_messages(
     conn: &Connection,
     conversation_id: i64,
-    page: u32,
-    per_page: u32,
+    offset: i64,
+    limit: u32,
 ) -> anyhow::Result<Vec<MessageRow>> {
-    let offset = page * per_page;
     let mut stmt = conn.prepare(
         "SELECT m.id,
                 m.guid,
@@ -488,13 +488,13 @@ pub fn get_messages(
          LEFT JOIN contacts ct ON ct.id = m.sender_id
          WHERE m.conversation_id = ?1
            AND m.is_reaction = FALSE
-         ORDER BY m.date_unix DESC
+         ORDER BY m.date_unix DESC, m.id DESC
          LIMIT ?2 OFFSET ?3",
     )?;
 
     let rows = stmt
         .query_map(
-            rusqlite::params![conversation_id, per_page, offset],
+            rusqlite::params![conversation_id, limit, offset],
             map_message_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;
@@ -839,9 +839,12 @@ pub fn get_message_attachments(
 
     let placeholders: Vec<String> = message_ids.iter().map(|_| "?".to_string()).collect();
     let sql = format!(
-        "SELECT id, message_id, filename, mime_type, uti, transfer_name, total_bytes, is_sticker
+        "SELECT id, message_id, filename, mime_type, uti, transfer_name, total_bytes, is_sticker,
+                resolved_path, backup_source_path
          FROM attachments
          WHERE message_id IN ({})
+           AND (filename IS NULL OR filename NOT LIKE '%.pluginPayloadAttachment')
+           AND (transfer_name IS NULL OR transfer_name NOT LIKE '%.pluginPayloadAttachment')
          ORDER BY id",
         placeholders.join(",")
     );
@@ -854,11 +857,18 @@ pub fn get_message_attachments(
 
     let rows = stmt
         .query_map(params.as_slice(), |row| {
+            let filename: Option<String> = row.get(2)?;
+            let path = attachment_path(
+                row.get::<_, Option<String>>(8)?.as_deref(),
+                row.get::<_, Option<String>>(9)?.as_deref(),
+                filename.as_deref(),
+            );
             Ok((
                 row.get::<_, i64>(1)?,
                 MessageAttachment {
                     id: row.get(0)?,
-                    filename: row.get(2)?,
+                    filename,
+                    file_exists: path.is_some(),
                     mime_type: row.get(3)?,
                     uti: row.get(4)?,
                     transfer_name: row.get(5)?,
@@ -1082,27 +1092,41 @@ impl AttachmentRow {
     }
 
     pub fn existing_path(&self) -> Option<PathBuf> {
-        let local = self.resolved_path.as_deref().map(Path::new);
-        let backup = self.backup_source_path.as_deref().map(Path::new);
-        if let Some(path) = [local, backup].into_iter().flatten().find(|p| p.is_file()) {
-            return Some(path.to_owned());
-        }
-
-        // The absolute path saved at import can refer to a previous home directory.
-        let original = Path::new(self.filename.as_deref()?);
-        let relative = original.strip_prefix("~").unwrap_or(original);
-        if !relative.starts_with("Library/Messages/Attachments")
-            || relative.components().any(|part| part == Component::ParentDir)
-        {
-            return None;
-        }
-        let path = PathBuf::from(std::env::var_os("HOME")?).join(relative);
-        (local != Some(path.as_path()) && path.is_file()).then_some(path)
+        attachment_path(
+            self.resolved_path.as_deref(),
+            self.backup_source_path.as_deref(),
+            self.filename.as_deref(),
+        )
     }
 
     pub fn is_available(&self) -> bool {
         self.existing_path().is_some()
     }
+}
+
+fn attachment_path(
+    resolved_path: Option<&str>,
+    backup_source_path: Option<&str>,
+    filename: Option<&str>,
+) -> Option<PathBuf> {
+    let local = resolved_path.map(Path::new);
+    let backup = backup_source_path.map(Path::new);
+    if let Some(path) = [local, backup].into_iter().flatten().find(|p| p.is_file()) {
+        return Some(path.to_owned());
+    }
+
+    // The absolute path saved at import can refer to a previous home directory.
+    let original = Path::new(filename?);
+    let relative = original.strip_prefix("~").unwrap_or(original);
+    if !relative.starts_with("Library/Messages/Attachments")
+        || relative
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    let path = PathBuf::from(std::env::var_os("HOME")?).join(relative);
+    (local != Some(path.as_path()) && path.is_file()).then_some(path)
 }
 
 fn infer_attachment_category(
@@ -1345,35 +1369,29 @@ fn attachment_uti_predicate(uti_prefixes: &[&str], uti_exact: &[&str]) -> String
     format!("({})", clauses.join(" OR "))
 }
 
+fn attachment_filter(mime: Option<&str>, sync: Option<&str>) -> String {
+    let category = attachment_category_sql(mime.unwrap_or_default());
+    let availability = match sync {
+        Some("local") => "a.file_exists = 1",
+        Some("icloud") => "a.ck_sync_state = 1",
+        Some("missing") => "a.file_exists = 0",
+        _ => "1 = 1",
+    };
+    format!(
+        "WHERE (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
+           AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
+           AND ({category}) AND {availability}"
+    )
+}
+
 pub fn list_attachments(
     conn: &Connection,
     mime_filter: Option<&str>,
+    sync: Option<&str>,
     offset: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<AttachmentRow>> {
-    // Base where clause to exclude pluginPayloadAttachment files
-    let base_where = "WHERE (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment') AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')";
-
-    let (where_clause, params): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = match mime_filter {
-        Some("image") => (
-            format!("{} AND {}", base_where, attachment_category_sql("image")),
-            vec![],
-        ),
-        Some("video") => (
-            format!("{} AND {}", base_where, attachment_category_sql("video")),
-            vec![],
-        ),
-        Some("audio") => (
-            format!("{} AND {}", base_where, attachment_category_sql("audio")),
-            vec![],
-        ),
-        Some("other") => (
-            format!("{} AND {}", base_where, attachment_category_sql("other")),
-            vec![],
-        ),
-        _ => (base_where.to_string(), vec![]),
-    };
-
+    let where_clause = attachment_filter(mime_filter, sync);
     let sql = format!(
         "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
                 a.file_exists, a.transfer_name,
@@ -1387,13 +1405,12 @@ pub fn list_attachments(
          JOIN conversations c ON c.id = m.conversation_id
          {where_clause}
          ORDER BY m.date_unix DESC, m.id DESC, a.id DESC
-         LIMIT {limit} OFFSET {offset}"
+         LIMIT ?1 OFFSET ?2"
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let rows = stmt
-        .query_map(param_refs.as_slice(), |row| {
+        .query_map([limit, offset], |row| {
             Ok(AttachmentRow {
                 id: row.get(0)?,
                 filename: row.get(1)?,
@@ -1453,50 +1470,14 @@ pub fn get_attachment(conn: &Connection, id: i64) -> anyhow::Result<Option<Attac
     Ok(row)
 }
 
-pub fn count_attachments(conn: &Connection, mime_filter: Option<&str>) -> anyhow::Result<i64> {
-    let base_where = "(filename IS NULL OR filename NOT LIKE '%.pluginPayloadAttachment') AND (transfer_name IS NULL OR transfer_name NOT LIKE '%.pluginPayloadAttachment')";
-    let (sql, params): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = match mime_filter {
-        Some("image") => (
-            format!(
-                "SELECT COUNT(*) FROM attachments a WHERE {} AND {}",
-                base_where,
-                attachment_category_sql("image")
-            ),
-            vec![],
-        ),
-        Some("video") => (
-            format!(
-                "SELECT COUNT(*) FROM attachments a WHERE {} AND {}",
-                base_where,
-                attachment_category_sql("video")
-            ),
-            vec![],
-        ),
-        Some("audio") => (
-            format!(
-                "SELECT COUNT(*) FROM attachments a WHERE {} AND {}",
-                base_where,
-                attachment_category_sql("audio")
-            ),
-            vec![],
-        ),
-        Some("other") => (
-            format!(
-                "SELECT COUNT(*) FROM attachments a WHERE {} AND {}",
-                base_where,
-                attachment_category_sql("other")
-            ),
-            vec![],
-        ),
-        _ => (
-            format!("SELECT COUNT(*) FROM attachments a WHERE {}", base_where),
-            vec![],
-        ),
-    };
-
-    let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let count: i64 = conn.query_row(&sql, param_refs.as_slice(), |r| r.get(0))?;
-    Ok(count)
+pub fn count_attachments(
+    conn: &Connection,
+    mime_filter: Option<&str>,
+    sync: Option<&str>,
+) -> anyhow::Result<i64> {
+    let filter = attachment_filter(mime_filter, sync);
+    let sql = format!("SELECT COUNT(*) FROM attachments a {filter}");
+    Ok(conn.query_row(&sql, [], |row| row.get(0))?)
 }
 
 pub fn conversation_attachments(

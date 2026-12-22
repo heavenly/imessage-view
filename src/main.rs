@@ -28,7 +28,7 @@ enum Commands {
         #[arg(long, help = "Force a full reimport (drop and recreate all tables)")]
         full: bool,
     },
-    /// Start the web server
+    /// Start the web server (build the UI with npm --prefix frontend ci && npm --prefix frontend run build)
     Serve {
         #[arg(long, help = "Path to the 32-byte Find My LocalStorage.key file")]
         findmy_key: Option<PathBuf>,
@@ -66,6 +66,10 @@ fn serve(findmy_key: Option<PathBuf>, findmy_db: Option<PathBuf>) -> anyhow::Res
         anyhow::bail!("Database not found at {db_path:?}. Run 'import' first.");
     }
 
+    if !Path::new("frontend/dist/index.html").is_file() {
+        anyhow::bail!("React UI not built. Run 'npm --prefix frontend ci && npm --prefix frontend run build' first.");
+    }
+
     let conn = db::open_existing(&db_path)?;
     let findmy = findmy_key
         .map(|key_path| findmy::FindMyConfig::new(key_path, findmy_db))
@@ -75,7 +79,7 @@ fn serve(findmy_key: Option<PathBuf>, findmy_db: Option<PathBuf>) -> anyhow::Res
     let state = state::AppState {
         db: Arc::new(Mutex::new(conn)),
         conversation_insights_cache: Arc::new(RwLock::new(HashMap::new())),
-        findmy: Arc::new(RwLock::new(findmy)),
+        findmy,
     };
 
     let app = web::router().with_state(state);

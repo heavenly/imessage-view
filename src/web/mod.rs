@@ -1,18 +1,18 @@
 pub mod api;
 pub mod attachments;
+pub mod contacts;
+pub mod conversations;
 pub mod export;
 pub mod format;
-pub mod pages;
-pub mod partials;
-pub mod recovery;
 
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
+    let app = ServeFile::new("frontend/dist/index.html");
     Router::new()
         .nest(
             "/api",
@@ -20,6 +20,7 @@ pub fn router() -> Router<AppState> {
                 .route("/conversations", get(api::conversations))
                 .route("/conversations/{id}", get(api::conversation))
                 .route("/conversations/{id}/messages", get(api::messages))
+                .route("/conversations/{id}/insights", get(conversations::insights))
                 .route(
                     "/conversations/{id}/attachments",
                     get(api::conversation_attachments),
@@ -27,47 +28,28 @@ pub fn router() -> Router<AppState> {
                 .route("/search", get(api::search))
                 .route("/search/suggestions", get(api::search_suggestions))
                 .route("/attachments", get(api::attachments))
+                .route("/findmy", get(api::findmy))
                 .route("/recovery", get(api::recovery))
-                .route("/contacts/{id}/insights", get(api::contact_insights)),
+                .route("/contacts/{id}/insights", get(contacts::contact_insights)),
         )
-        .route("/", get(pages::index))
-        .route("/conversations/{id}", get(pages::conversation))
         .route("/conversations/{id}/export", get(export::export_messages))
-        .route("/conversations/{id}/photo", get(pages::conversation_photo))
-        .route("/contacts/{id}", get(pages::contact_insights))
-        .route("/contacts/{id}/photo", get(pages::contact_photo))
-        .route("/findmy", get(pages::findmy))
-        .route("/findmy/extract-key", post(pages::extract_findmy_key))
-        .route("/search", get(pages::search))
-        .route("/attachments", get(pages::attachments_page))
+        .route(
+            "/conversations/{id}/photo",
+            get(contacts::conversation_photo),
+        )
+        .route("/contacts/{id}/photo", get(contacts::contact_photo))
         .route("/attachments/download/{id}", get(attachments::download))
         .route("/attachments/preview/{id}", get(attachments::preview))
-        .route("/attachments/thumbnail/{id}", attachments::thumbnail_route())
-        .route("/recovery", get(recovery::recovery_page))
-        .route("/partials/messages", get(partials::messages_partial))
         .route(
-            "/partials/conversations",
-            get(partials::conversations_partial),
+            "/attachments/thumbnail/{id}",
+            attachments::thumbnail_route(),
         )
-        .route(
-            "/partials/search-results",
-            get(partials::search_results_partial),
-        )
-        .route(
-            "/partials/conversation-attachments",
-            get(partials::conversation_attachments_partial),
-        )
-        .route(
-            "/partials/conversation-panel",
-            get(partials::conversation_panel_partial),
-        )
-        .route(
-            "/partials/conversation-insights",
-            get(partials::conversation_insights_partial),
-        )
-        .route(
-            "/partials/unified-search",
-            get(partials::unified_search_partial),
-        )
-        .nest_service("/static", ServeDir::new("static"))
+        .nest_service("/assets", ServeDir::new("frontend/dist/assets"))
+        .route_service("/", app.clone())
+        .route_service("/conversations/{id}", app.clone())
+        .route_service("/contacts/{id}", app.clone())
+        .route_service("/search", app.clone())
+        .route_service("/attachments", app.clone())
+        .route_service("/findmy", app.clone())
+        .route_service("/recovery", app)
 }

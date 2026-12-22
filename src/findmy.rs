@@ -7,8 +7,6 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 const PAGE_SIZE: usize = 4096;
 const RESERVED_OFFSET: usize = 4084;
@@ -31,12 +29,6 @@ impl FindMyConfig {
 
         Ok(Self { key_path, db_path })
     }
-}
-
-#[derive(Debug)]
-pub struct ExtractKeyResult {
-    pub key_path: PathBuf,
-    pub message: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,85 +71,6 @@ pub fn default_config_from_saved_key() -> Result<Option<FindMyConfig>> {
     } else {
         Ok(None)
     }
-}
-
-pub fn extract_localstorage_key(key_path: &Path, db_path: &Path) -> Result<ExtractKeyResult> {
-    if !cfg!(target_os = "macos") {
-        bail!("Find My key extraction is only available on macOS");
-    }
-
-    if Command::new("lldb")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        bail!(
-            "lldb is not available. Install Xcode Command Line Tools with xcode-select --install"
-        );
-    }
-
-    let parent = key_path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid Find My key path {}", key_path.display()))?;
-    fs::create_dir_all(parent)?;
-    let _ = fs::remove_file(key_path);
-
-    let script_path = parent.join("extract_localstorage_key.py");
-    fs::write(&script_path, extraction_script(key_path)?)?;
-
-    let child = Command::new("lldb")
-        .arg("--wait-for")
-        .arg("-n")
-        .arg("findmylocateagent")
-        .arg("-o")
-        .arg("settings set frame-format ''")
-        .arg("-o")
-        .arg("settings set auto-confirm true")
-        .arg("-o")
-        .arg(format!("command script import {}", script_path.display()))
-        .arg("-o")
-        .arg("c")
-        .arg("-o")
-        .arg("quit")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to start lldb")?;
-
-    std::thread::sleep(Duration::from_secs(1));
-    restart_findmy_agent();
-
-    let output = wait_with_timeout(child, Duration::from_secs(35))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !key_path.exists() {
-        let details = [stdout.trim(), stderr.trim()]
-            .into_iter()
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!(
-            "LocalStorage.key was not captured. macOS usually requires SIP disabled and AMFI boot args disabled for lldb to attach to findmylocateagent.{}{}",
-            if details.is_empty() { "" } else { "\n\nlldb output:\n" },
-            details
-        );
-    }
-
-    let key_len = fs::metadata(key_path)?.len();
-    if key_len != 32 {
-        bail!("captured key has invalid length: {key_len} bytes");
-    }
-
-    let config = FindMyConfig::new(key_path.to_path_buf(), Some(db_path.to_path_buf()))?;
-    read_friend_locations(&config).context("captured key could not decrypt Find My database")?;
-
-    Ok(ExtractKeyResult {
-        key_path: key_path.to_path_buf(),
-        message: format!("Saved and verified {}", key_path.display()),
-    })
 }
 
 pub fn read_friend_locations(config: &FindMyConfig) -> Result<Vec<FriendLocation>> {
@@ -255,154 +168,6 @@ fn write_merged_db(pages: &BTreeMap<u32, Vec<u8>>) -> Result<PathBuf> {
     ));
     fs::write(&path, merged)?;
     Ok(path)
-}
-
-fn extraction_script(key_path: &Path) -> Result<String> {
-    let key_path = serde_json::to_string(&key_path.to_string_lossy())?;
-    Ok(format!(
-        r#"
-import lldb
-from pathlib import Path
-
-KEY_FILE = Path({key_path})
-_done = False
-_bp = None
-
-def _is_x86(frame):
-    triple = frame.GetThread().GetProcess().GetTarget().GetTriple() or ""
-    return triple.startswith("x86_64")
-
-def _arg(frame, n):
-    names = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"] if _is_x86(frame) else ["x0", "x1", "x2", "x3", "x4", "x5"]
-    return frame.FindRegister(names[n]).GetValueAsUnsigned()
-
-def _read_mem(process, ptr, size):
-    if not ptr or size <= 0 or size > 65536:
-        return None
-    err = lldb.SBError()
-    data = process.ReadMemory(int(ptr), int(size), err)
-    return bytes(data) if err.Success() else None
-
-def _get_db_path(frame, db_ptr):
-    global _bp
-    if _bp and _bp.IsValid():
-        _bp.SetEnabled(False)
-    opts = lldb.SBExpressionOptions()
-    opts.SetTimeoutInMicroSeconds(5_000_000)
-    opts.SetTryAllThreads(False)
-    result = frame.EvaluateExpression('(char*)sqlite3_db_filename((void*)%d, "main")' % db_ptr, opts)
-    if _bp and _bp.IsValid():
-        _bp.SetEnabled(True)
-    if result.GetError().Fail():
-        return None
-    ptr = result.GetValueAsUnsigned()
-    if not ptr:
-        return None
-    data = _read_mem(frame.GetThread().GetProcess(), ptr, 512)
-    if not data:
-        return None
-    return data.split(b"\x00")[0].decode("utf-8", errors="replace")
-
-def on_sqlite3_key_v2(frame, bp_loc, extra_args, internal_dict):
-    global _done
-    if _done:
-        return False
-    process = frame.GetThread().GetProcess()
-    db_ptr = _arg(frame, 0)
-    key_ptr = _arg(frame, 2)
-    key_len = _arg(frame, 3)
-    print("sqlite3_key_v2 hit len=%d" % key_len, flush=True)
-    if key_len != 32:
-        return False
-    db_path = _get_db_path(frame, db_ptr)
-    if not db_path or "LocalStorage" not in db_path:
-        return False
-    key_data = _read_mem(process, key_ptr, 32)
-    if not key_data:
-        print("failed to read key memory", flush=True)
-        return False
-    KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    KEY_FILE.write_bytes(key_data)
-    _done = True
-    print("captured LocalStorage key", flush=True)
-    process.Kill()
-    return False
-
-def __lldb_init_module(debugger, internal_dict):
-    global _bp
-    target = debugger.GetSelectedTarget()
-    if not target or not target.IsValid():
-        print("no valid target", flush=True)
-        return
-    _bp = target.BreakpointCreateByName("sqlite3_key_v2")
-    _bp.SetScriptCallbackFunction("extract_localstorage_key.on_sqlite3_key_v2")
-    print("intercepting sqlite3_key_v2", flush=True)
-"#
-    ))
-}
-
-fn wait_with_timeout(
-    mut child: std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::Output> {
-    let start = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return child
-                .wait_with_output()
-                .context("failed to collect lldb output");
-        }
-
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .context("failed to collect lldb output")?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "timed out waiting for lldb to capture LocalStorage.key.{}{}{}{}",
-                if stdout.trim().is_empty() {
-                    ""
-                } else {
-                    "\nstdout:\n"
-                },
-                stdout.trim(),
-                if stderr.trim().is_empty() {
-                    ""
-                } else {
-                    "\nstderr:\n"
-                },
-                stderr.trim()
-            );
-        }
-
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-fn restart_findmy_agent() {
-    if let Ok(uid_output) = Command::new("id").arg("-u").output() {
-        if uid_output.status.success() {
-            if let Ok(uid) = String::from_utf8(uid_output.stdout) {
-                let domain = format!("gui/{}/com.apple.findmy.findmylocateagent", uid.trim());
-                let _ = Command::new("launchctl")
-                    .arg("kickstart")
-                    .arg("-k")
-                    .arg(domain)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-        }
-    }
-
-    let _ = Command::new("open")
-        .arg("-gja")
-        .arg("FindMy")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 fn query_locations(db_path: &Path) -> Result<Vec<FriendLocation>> {

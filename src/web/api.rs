@@ -4,14 +4,17 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::db::queries;
+use crate::findmy::{read_friend_locations, FriendLocation};
 use crate::search;
 use crate::state::AppState;
 
-use super::format::{display_initial, format_contact_label, format_contact_value};
-use super::pages::{self, ConversationRow};
-use super::partials::{
-    self, ConversationShellData, MessagesData, MessagesQuery, ATTACHMENTS_PER_PAGE,
+use super::conversations::{
+    self, canonical_conversation_id, ConversationRow, ConversationShellData, MessagesData,
+    MessagesQuery,
 };
+use super::format::{display_initial, format_contact_label, format_contact_value};
+
+const ATTACHMENTS_PER_PAGE: u32 = 50;
 
 #[derive(Deserialize)]
 pub struct ConversationsApiQuery {
@@ -30,7 +33,7 @@ pub async fn conversations(
 ) -> Json<ConversationsResponse> {
     let filter = params.filter.as_deref().filter(|value| !value.is_empty());
     Json(ConversationsResponse {
-        conversations: pages::build_conversation_rows(&state, filter),
+        conversations: conversations::build_conversation_rows(&state, filter),
     })
 }
 
@@ -42,35 +45,10 @@ pub struct ConversationApiQuery {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationResponse {
-    pub conversation_id: i64,
-    pub contact_initial: String,
-    pub contact_name: String,
-    pub is_group: bool,
-    pub primary_contact_id: Option<i64>,
-    pub participant_count: usize,
-    pub participant_summary: String,
-    pub attachment_count: Option<i64>,
-    pub has_photo: bool,
-    pub focus_message_id: Option<i64>,
-    pub export_participants: Vec<partials::ExportParticipantView>,
-}
-
-impl ConversationResponse {
-    fn from_shell(shell: ConversationShellData, focus_message_id: Option<i64>) -> Self {
-        Self {
-            conversation_id: shell.conversation_id,
-            contact_initial: shell.contact_initial,
-            contact_name: shell.contact_name,
-            is_group: shell.is_group,
-            primary_contact_id: shell.primary_contact_id,
-            participant_count: shell.participant_count,
-            participant_summary: shell.participant_summary,
-            attachment_count: None,
-            has_photo: shell.has_photo,
-            focus_message_id,
-            export_participants: shell.export_participants,
-        }
-    }
+    #[serde(flatten)]
+    shell: ConversationShellData,
+    attachment_count: i64,
+    focus_message_id: Option<i64>,
 }
 
 pub async fn conversation(
@@ -80,8 +58,13 @@ pub async fn conversation(
 ) -> Json<ConversationResponse> {
     let conn = state.db.lock().unwrap();
     let conversation_id = canonical_conversation_id(&conn, id);
-    let shell = partials::build_conversation_shell(&conn, conversation_id);
-    Json(ConversationResponse::from_shell(shell, params.focus))
+    let shell = conversations::build_conversation_shell(&conn, conversation_id);
+    Json(ConversationResponse {
+        shell,
+        attachment_count: queries::count_conversation_attachments(&conn, conversation_id)
+            .unwrap_or(0),
+        focus_message_id: params.focus,
+    })
 }
 
 pub async fn messages(
@@ -91,7 +74,7 @@ pub async fn messages(
 ) -> Json<MessagesData> {
     params.conversation_id = Some(id);
     let conn = state.db.lock().unwrap();
-    Json(partials::build_messages_data(&conn, &params))
+    Json(conversations::build_messages_data(&conn, &params))
 }
 
 #[derive(Deserialize)]
@@ -229,7 +212,7 @@ fn search_message_hit(row: search::SearchResult) -> SearchMessageHit {
         date_formatted: DateTime::from_timestamp(row.date_unix, 0)
             .map(|dt| dt.format("%b %d, %Y").to_string())
             .unwrap_or_else(|| "Unknown date".to_string()),
-        snippet: row.highlighted_body.or(row.body).unwrap_or_default(),
+        snippet: row.highlighted_body.unwrap_or_default(),
     }
 }
 
@@ -288,15 +271,23 @@ pub async fn attachments(
     let page = params.page.unwrap_or(1).max(1) as i64;
     let filter = params.filter.as_deref().filter(|value| !value.is_empty());
     let conn = state.db.lock().unwrap();
-    let total_count = queries::count_attachments(&conn, None).unwrap_or(0);
-    let image_count = queries::count_attachments(&conn, Some("image")).unwrap_or(0);
-    let video_count = queries::count_attachments(&conn, Some("video")).unwrap_or(0);
-    let audio_count = queries::count_attachments(&conn, Some("audio")).unwrap_or(0);
-    let other_count = queries::count_attachments(&conn, Some("other")).unwrap_or(0);
-    let filtered_count = queries::count_attachments(&conn, filter).unwrap_or(0);
+    let sync = params.sync.as_deref();
+    let count = |kind| queries::count_attachments(&conn, kind, sync).unwrap_or(0);
+    let total_count = count(None);
+    let image_count = count(Some("image"));
+    let video_count = count(Some("video"));
+    let audio_count = count(Some("audio"));
+    let other_count = count(Some("other"));
+    let filtered_count = match filter {
+        Some("image") => image_count,
+        Some("video") => video_count,
+        Some("audio") => audio_count,
+        Some("other") => other_count,
+        _ => total_count,
+    };
     let total_pages = ((filtered_count + PER_PAGE - 1) / PER_PAGE) as u32;
     let offset = (page - 1) * PER_PAGE;
-    let attachments = queries::list_attachments(&conn, filter, offset, PER_PAGE)
+    let attachments = queries::list_attachments(&conn, filter, sync, offset, PER_PAGE)
         .unwrap_or_default()
         .into_iter()
         .map(attachment_response)
@@ -338,7 +329,7 @@ pub async fn conversation_attachments(
     Query(params): Query<ConversationAttachmentsApiQuery>,
 ) -> Json<ConversationAttachmentsResponse> {
     let page = params.page.unwrap_or(0);
-    let offset = (page * ATTACHMENTS_PER_PAGE) as i64;
+    let offset = i64::from(page) * i64::from(ATTACHMENTS_PER_PAGE);
     let limit = (ATTACHMENTS_PER_PAGE + 1) as i64;
     let conn = state.db.lock().unwrap();
     let conversation_id = canonical_conversation_id(&conn, id);
@@ -437,45 +428,98 @@ pub async fn recovery(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContactInsightsResponse {
-    pub contact_id: i64,
-    pub contact_name: String,
-    pub contact_handle: String,
-    pub contact_initial: String,
-    pub has_photo: bool,
-    pub has_conversation: bool,
-    pub conversation_id: Option<i64>,
-    pub conversation_link: Option<String>,
+pub struct FindMyResponse {
+    is_configured: bool,
+    error_message: String,
+    locations: Vec<FriendLocation>,
+    updated_at: String,
 }
 
-pub async fn contact_insights(
+pub async fn findmy(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Json<ContactInsightsResponse> {
-    let conn = state.db.lock().unwrap();
-    let contact = queries::get_contact_basic_info(&conn, id)
-        .unwrap_or_default()
-        .unwrap_or(queries::ContactBasicInfo {
-            id,
-            name: "Unknown".to_string(),
-            handle: "Unknown".to_string(),
-            has_photo: false,
-        });
-    let conversation_id = queries::get_contact_conversation_id(&conn, id).unwrap_or_default();
-    let contact_name = format_contact_value(&contact.name);
-    let contact_handle = format_contact_value(&contact.handle);
-
-    Json(ContactInsightsResponse {
-        contact_id: id,
-        contact_initial: display_initial(&contact_name),
-        contact_name,
-        contact_handle,
-        has_photo: contact.has_photo,
-        has_conversation: conversation_id.is_some(),
-        conversation_id,
-        conversation_link: conversation_id
-            .map(|conversation_id| format!("/conversations/{conversation_id}")),
+) -> Result<Json<FindMyResponse>, axum::http::StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        let mut locations = Vec::new();
+        let mut error_message = String::new();
+        if let Some(config) = &state.findmy {
+            match read_friend_locations(config) {
+                Ok(rows) => locations = enrich_findmy_locations(&state, rows),
+                Err(err) => error_message = err.to_string(),
+            }
+        }
+        Json(FindMyResponse {
+            is_configured: state.findmy.is_some(),
+            error_message,
+            locations,
+            updated_at: chrono::Local::now()
+                .format("%b %d, %Y %-I:%M %p")
+                .to_string(),
+        })
     })
+    .await
+    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn enrich_findmy_locations(
+    state: &AppState,
+    mut locations: Vec<FriendLocation>,
+) -> Vec<FriendLocation> {
+    let conn = state.db.lock().unwrap();
+
+    for location in &mut locations {
+        if let Ok(Some(contact)) = queries::find_contact_by_handle(&conn, &location.handle) {
+            location.contact_id = Some(contact.id);
+            location.display_name = format_contact_value(&contact.name);
+            location.initial = display_initial(&location.display_name);
+            location.has_photo = contact.has_photo;
+            if contact.has_photo {
+                location.photo_url = format!("/contacts/{}/photo", contact.id);
+            }
+        }
+    }
+
+    dedupe_findmy_locations(locations)
+}
+
+fn dedupe_findmy_locations(locations: Vec<FriendLocation>) -> Vec<FriendLocation> {
+    let mut deduped: Vec<FriendLocation> = Vec::new();
+
+    for location in locations {
+        if location.findmy_id.is_empty() {
+            deduped.push(location);
+            continue;
+        }
+
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|existing| existing.findmy_id == location.findmy_id)
+        {
+            if findmy_display_score(&location) > findmy_display_score(existing) {
+                *existing = location;
+            }
+        } else {
+            deduped.push(location);
+        }
+    }
+
+    deduped
+}
+
+fn findmy_display_score(location: &FriendLocation) -> u8 {
+    let mut score = 0;
+    if location.contact_id.is_some() {
+        score += 2;
+    }
+    if location.has_photo {
+        score += 2;
+    }
+    if !location.display_name.contains('@') {
+        score += 1;
+    }
+    if location.display_name != format_contact_value(&location.handle) {
+        score += 1;
+    }
+    score
 }
 
 fn attachment_response(row: queries::AttachmentRow) -> AttachmentResponse {
@@ -507,13 +551,6 @@ fn attachment_response(row: queries::AttachmentRow) -> AttachmentResponse {
         thumbnail_url: format!("/attachments/thumbnail/{}", row.id),
         download_url: format!("/attachments/download/{}", row.id),
     }
-}
-
-fn canonical_conversation_id(conn: &rusqlite::Connection, conversation_id: i64) -> i64 {
-    queries::resolve_canonical_conversation_id(conn, conversation_id)
-        .ok()
-        .flatten()
-        .unwrap_or(conversation_id)
 }
 
 #[cfg(test)]
@@ -572,7 +609,7 @@ mod tests {
         AppState {
             db: Arc::new(Mutex::new(conn)),
             conversation_insights_cache: Arc::new(RwLock::new(HashMap::new())),
-            findmy: Arc::new(RwLock::new(None)),
+            findmy: None,
         }
     }
 
@@ -599,7 +636,7 @@ mod tests {
         seed_messages(&conn, 1);
         let state = app_state(conn);
 
-        let rows = pages::build_conversation_rows(&state, None);
+        let rows = conversations::build_conversation_rows(&state, None);
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 10);
@@ -621,7 +658,7 @@ mod tests {
             after: None,
         };
 
-        let data = partials::build_messages_data(&conn, &params);
+        let data = conversations::build_messages_data(&conn, &params);
         let ids = data
             .groups
             .iter()
@@ -647,7 +684,7 @@ mod tests {
             after: None,
         };
 
-        let data = partials::build_messages_data(&conn, &params);
+        let data = conversations::build_messages_data(&conn, &params);
         let ids = data
             .groups
             .iter()

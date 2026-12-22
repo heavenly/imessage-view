@@ -119,7 +119,7 @@ pub async fn contact_insights(
 }
 
 fn build_contact_insights(state: AppState, id: i64) -> Json<ContactInsights> {
-    let conn = state.db.lock().unwrap();
+    let conn = state.background_db.lock().unwrap();
 
     let contact = queries::get_contact_basic_info(&conn, id)
         .unwrap_or_default()

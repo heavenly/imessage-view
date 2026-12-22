@@ -10,9 +10,16 @@ interface Props {
 }
 
 export function Thumbnail({ attachment, onPreview, inlinePhoto }: Props & { inlinePhoto?: boolean }) {
-  const [failed, setFailed] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string>();
   const Icon = attachment.isImage ? Image : attachment.isVideo ? Play : attachment.isAudio ? Music : File;
   const canPreview = attachment.fileExists && (attachment.isImage || attachment.isVideo);
+  const canResize = inlinePhoto && !failedUrl && (
+    /^image\/(jpe?g|heic|heif|png)$/i.test(attachment.mimeType ?? "") ||
+    /\.(jpe?g|heic|heif|png)$/i.test(attachment.displayName)
+  );
+  const src = canResize
+    ? `${attachment.thumbnailUrl}?inline=true`
+    : inlinePhoto ? attachment.previewUrl : attachment.thumbnailUrl;
   return (
     <button
       type="button"
@@ -21,12 +28,12 @@ export function Thumbnail({ attachment, onPreview, inlinePhoto }: Props & { inli
       onClick={() => onPreview(attachment)}
       disabled={!canPreview}
     >
-      {canPreview && !failed ? (
+      {canPreview && src !== failedUrl ? (
         <img
-          src={inlinePhoto ? attachment.previewUrl : attachment.thumbnailUrl}
+          src={src}
           alt={attachment.displayName}
           loading="lazy"
-          onError={() => setFailed(true)}
+          onError={() => setFailedUrl(src)}
         />
       ) : <Icon size={22} />}
     </button>

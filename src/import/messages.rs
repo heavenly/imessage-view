@@ -22,7 +22,7 @@ use rusqlite::{params_from_iter, Connection, Statement};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::import::contacts::ContactInfo;
+use crate::import::contacts::{normalize_handle, ContactInfo};
 
 struct MessageRow {
     apple_message_id: i64,
@@ -57,6 +57,7 @@ pub fn import_messages(
 ) -> Result<u64> {
     eprintln!("Importing contacts...");
     let (handle_ids, handle_id_map) = import_contacts(source_conn, port_db, &contacts_map)?;
+    drop(contacts_map);
     eprintln!("Imported {} unique contacts", handle_ids.len());
 
     eprintln!("Caching chat participants...");
@@ -375,7 +376,6 @@ fn import_contacts(
 ) -> Result<(HashSet<i64>, HashMap<i64, i64>)> {
     let mut ids: HashSet<i64> = HashSet::new();
     let mut handle_id_map: HashMap<i64, i64> = HashMap::new();
-    let mut handle_to_canonical: HashMap<String, i64> = HashMap::new();
     let tx = port_db.transaction().map_err(|_| Error)?;
     {
         let mut stmt = tx
@@ -386,7 +386,8 @@ fn import_contacts(
                      display_name = excluded.display_name,
                      service = excluded.service,
                      person_centric_id = excluded.person_centric_id,
-                     photo = COALESCE(excluded.photo, contacts.photo)",
+                     photo = COALESCE(excluded.photo, contacts.photo)
+                 RETURNING id",
             )
             .map_err(|_| Error)?;
         Handle::stream(source_conn, |result| {
@@ -394,28 +395,24 @@ fn import_contacts(
             let source_handle_id = handle.rowid as i64;
 
             let contact_info = lookup_contact_info(&handle.id, contacts_map);
-            let display_name = contact_info.as_ref().map(|ci| ci.display_name.as_str());
-            let photo = contact_info.as_ref().and_then(|ci| ci.photo.as_deref());
+            let display_name = contact_info.map(|ci| ci.display_name.as_str());
+            let photo = contact_info.and_then(|ci| ci.photo.as_deref());
 
-            let _rows_affected = stmt
-                .execute((
-                    source_handle_id,
-                    &handle.id,
-                    display_name,
-                    None::<&str>,
-                    handle.person_centric_id.as_deref(),
-                    photo,
-                ))
-                .map_err(|_e| Error)?;
-            let destination_contact_id = get_contact_id_by_handle(&tx, &handle.id)?;
-
-            if let Some(&canonical_id) = handle_to_canonical.get(&handle.id) {
-                handle_id_map.insert(source_handle_id, canonical_id);
-            } else {
-                ids.insert(destination_contact_id);
-                handle_to_canonical.insert(handle.id.clone(), destination_contact_id);
-                handle_id_map.insert(source_handle_id, destination_contact_id);
-            }
+            let destination_contact_id = stmt
+                .query_row(
+                    (
+                        source_handle_id,
+                        &handle.id,
+                        display_name,
+                        None::<&str>,
+                        handle.person_centric_id.as_deref(),
+                        photo,
+                    ),
+                    |row| row.get(0),
+                )
+                .map_err(|_| Error)?;
+            ids.insert(destination_contact_id);
+            handle_id_map.insert(source_handle_id, destination_contact_id);
 
             Ok::<(), Error>(())
         })
@@ -654,24 +651,12 @@ fn lookup_contact_info<'a>(
     handle_id: &str,
     contacts_map: &'a HashMap<String, ContactInfo>,
 ) -> Option<&'a ContactInfo> {
-    if let Some(info) = contacts_map.get(handle_id) {
-        return Some(info);
-    }
-
-    let normalized = if handle_id.contains('@') {
-        handle_id.trim().to_lowercase()
-    } else {
-        let digits: String = handle_id.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() == 11 && digits.starts_with('1') {
-            digits[1..].to_string()
-        } else {
-            digits
-        }
-    };
-
-    contacts_map.get(&normalized)
+    contacts_map
+        .get(handle_id)
+        .or_else(|| contacts_map.get(&normalize_handle(handle_id)))
 }
 
+#[cfg(test)]
 fn get_contact_id_by_handle(conn: &Connection, handle: &str) -> Result<i64> {
     conn.query_row(
         "SELECT id FROM contacts WHERE handle = ?1",

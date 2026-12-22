@@ -15,6 +15,7 @@ pub struct CachedConversationInsights {
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
+    pub background_db: Arc<Mutex<Connection>>,
     pub conversation_insights_cache: Arc<RwLock<HashMap<i64, CachedConversationInsights>>>,
     pub findmy: Option<FindMyConfig>,
 }

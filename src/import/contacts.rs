@@ -1,16 +1,48 @@
-use std::collections::HashMap;
+use rusqlite::{Connection, OpenFlags, Statement};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-
-use rusqlite::{Connection, OpenFlags};
+use std::sync::Arc;
 use tracing::warn;
 
+#[derive(Default)]
 pub struct ContactInfo {
     pub display_name: String,
-    pub photo: Option<Vec<u8>>,
+    pub photo: Option<Arc<Vec<u8>>>,
+}
+
+pub fn resolve_for_handles(source: &Connection) -> HashMap<String, ContactInfo> {
+    let handles = match handle_keys(source) {
+        Ok(handles) => handles,
+        Err(e) => {
+            warn!("Could not read iMessage handles, resolving all contacts: {e}");
+            return resolve_contacts();
+        }
+    };
+    if handles.is_empty() {
+        return HashMap::new();
+    }
+    resolve_matching(Some(&handles))
+}
+
+fn handle_keys(source: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = source.prepare("SELECT id FROM handle WHERE id IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut handles = HashSet::new();
+    for row in rows {
+        let handle = row?;
+        handles.insert(normalize_handle(&handle));
+        handles.insert(handle);
+    }
+    handles.remove("");
+    Ok(handles)
 }
 
 pub fn resolve_contacts() -> HashMap<String, ContactInfo> {
-    let mut contacts: HashMap<String, ContactInfo> = HashMap::new();
+    resolve_matching(None)
+}
+
+fn resolve_matching(handles: Option<&HashSet<String>>) -> HashMap<String, ContactInfo> {
+    let mut contacts = HashMap::new();
 
     let db_paths = match find_addressbook_dbs() {
         Ok(paths) => paths,
@@ -25,36 +57,20 @@ pub fn resolve_contacts() -> HashMap<String, ContactInfo> {
         return contacts;
     }
 
+    let nickname_photos = load_imessage_nickname_photos(handles);
     for db_path in &db_paths {
-        if let Err(e) = load_contacts_from_db(db_path, &mut contacts) {
+        if let Err(e) = load_contacts_from_db(db_path, handles, &nickname_photos, &mut contacts) {
             warn!("Could not read AddressBook at {}: {e}", db_path.display());
         }
     }
 
-    let nickname_photos = load_imessage_nickname_photos();
     if !nickname_photos.is_empty() {
         eprintln!(
             "Loaded {} iMessage profile photos from NickNameCache",
             nickname_photos.len()
         );
-        for (handle, photo_bytes) in nickname_photos {
-            let normalized = if handle.contains('@') {
-                normalize_email(&handle)
-            } else {
-                normalize_phone(&handle)
-            };
-            if normalized.is_empty() {
-                continue;
-            }
-            contacts
-                .entry(normalized)
-                .and_modify(|existing| {
-                    existing.photo = Some(photo_bytes.clone());
-                })
-                .or_insert(ContactInfo {
-                    display_name: String::new(),
-                    photo: Some(photo_bytes),
-                });
+        for (handle, photo) in nickname_photos {
+            contacts.entry(handle).or_default().photo = Some(Arc::new(photo));
         }
     }
 
@@ -88,7 +104,11 @@ fn find_addressbook_dbs() -> Result<Vec<PathBuf>, std::io::Error> {
     Ok(paths)
 }
 
-fn load_imessage_nickname_photos() -> HashMap<String, Vec<u8>> {
+fn matches_handle(key: &str, handles: Option<&HashSet<String>>) -> bool {
+    !key.is_empty() && handles.is_none_or(|handles| handles.contains(key))
+}
+
+fn load_imessage_nickname_photos(handles: Option<&HashSet<String>>) -> HashMap<String, Vec<u8>> {
     let mut result: HashMap<String, Vec<u8>> = HashMap::new();
 
     let home = match std::env::var("HOME") {
@@ -166,11 +186,14 @@ fn load_imessage_nickname_photos() -> HashMap<String, Vec<u8>> {
             };
 
             let handle = match objects.get(k_uid).and_then(|o| o.as_string()) {
-                Some(s) => s.to_string(),
+                Some(s) => normalize_handle(s),
                 None => continue,
             };
+            if !matches_handle(&handle, handles) {
+                continue;
+            }
             let avatar_id = match objects.get(v_uid).and_then(|o| o.as_string()) {
-                Some(s) => s.to_string(),
+                Some(s) => s,
                 None => continue,
             };
 
@@ -191,6 +214,8 @@ fn load_imessage_nickname_photos() -> HashMap<String, Vec<u8>> {
 
 fn load_contacts_from_db(
     db_path: &PathBuf,
+    handles: Option<&HashSet<String>>,
+    nickname_photos: &HashMap<String, Vec<u8>>,
     contacts: &mut HashMap<String, ContactInfo>,
 ) -> anyhow::Result<()> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -199,95 +224,59 @@ fn load_contacts_from_db(
         .parent()
         .map(|p| p.join(".AddressBook-v22_SUPPORT/_EXTERNAL_DATA"));
 
-    let mut name_map: HashMap<i64, String> = HashMap::new();
-    let mut photo_map: HashMap<i64, Vec<u8>> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let pk: i64 = row.get(0)?;
-            let first: Option<String> = row.get(1)?;
-            let last: Option<String> = row.get(2)?;
-            let thumbnail: Option<Vec<u8>> = row.get(3)?;
-            let full_image: Option<Vec<u8>> = row.get(4)?;
-            Ok((pk, first, last, thumbnail, full_image))
-        })?;
-        for row in rows.flatten() {
-            let (pk, first, last, thumbnail, full_image) = row;
-            let display = format_name(first.as_deref(), last.as_deref());
-            if !display.is_empty() {
-                name_map.insert(pk, display);
-            }
-            let image = thumbnail
-                .and_then(|b| extract_image_data(b, &external_data_dir))
-                .or_else(|| full_image.and_then(|b| extract_image_data(b, &external_data_dir)));
-            if let Some(image_data) = image {
-                photo_map.insert(pk, image_data);
-            }
-        }
-    }
+    let mut names =
+        conn.prepare("SELECT ZFIRSTNAME, ZLASTNAME FROM ZABCDRECORD WHERE Z_PK = ?1")?;
+    let mut thumbnails =
+        conn.prepare("SELECT ZTHUMBNAILIMAGEDATA FROM ZABCDRECORD WHERE Z_PK = ?1")?;
+    let mut images = conn.prepare("SELECT ZIMAGEDATA FROM ZABCDRECORD WHERE Z_PK = ?1")?;
+    let mut photos = HashMap::new();
 
-    {
-        let mut stmt = conn.prepare("SELECT ZADDRESSNORMALIZED, ZOWNER FROM ZABCDEMAILADDRESS")?;
+    for (sql, normalize) in [
+        (
+            "SELECT ZADDRESSNORMALIZED, ZOWNER FROM ZABCDEMAILADDRESS",
+            normalize_email as fn(&str) -> String,
+        ),
+        (
+            "SELECT ZFULLNUMBER, ZOWNER FROM ZABCDPHONENUMBER",
+            normalize_phone,
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
-            let email: Option<String> = row.get(0)?;
-            let owner: Option<i64> = row.get(1)?;
-            Ok((email, owner))
+            let value: String = row.get(0)?;
+            let owner: i64 = row.get(1)?;
+            Ok((normalize(&value), owner))
         })?;
-        for row in rows.flatten() {
-            let (email, owner) = row;
-            if let (Some(email), Some(owner_id)) = (email, owner) {
-                if let Some(name) = name_map.get(&owner_id) {
-                    let normalized = normalize_email(&email);
-                    if !normalized.is_empty() {
-                        let new_photo = photo_map.get(&owner_id).cloned();
-                        contacts
-                            .entry(normalized)
-                            .and_modify(|existing| {
-                                existing.display_name = name.clone();
-                                if new_photo.is_some() {
-                                    existing.photo = new_photo.clone();
-                                }
-                            })
-                            .or_insert(ContactInfo {
-                                display_name: name.clone(),
-                                photo: new_photo,
-                            });
-                    }
-                }
+        for (key, owner) in rows.flatten() {
+            if !matches_handle(&key, handles) {
+                continue;
             }
-        }
-    }
+            let Ok(name) = names.query_row([owner], |row| {
+                let first: Option<String> = row.get(0)?;
+                let last: Option<String> = row.get(1)?;
+                Ok(format_name(first.as_deref(), last.as_deref()))
+            }) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
 
-    {
-        let mut stmt = conn.prepare("SELECT ZFULLNUMBER, ZOWNER FROM ZABCDPHONENUMBER")?;
-        let rows = stmt.query_map([], |row| {
-            let phone: Option<String> = row.get(0)?;
-            let owner: Option<i64> = row.get(1)?;
-            Ok((phone, owner))
-        })?;
-        for row in rows.flatten() {
-            let (phone, owner) = row;
-            if let (Some(phone), Some(owner_id)) = (phone, owner) {
-                if let Some(name) = name_map.get(&owner_id) {
-                    let normalized = normalize_phone(&phone);
-                    if !normalized.is_empty() {
-                        let new_photo = photo_map.get(&owner_id).cloned();
-                        contacts
-                            .entry(normalized)
-                            .and_modify(|existing| {
-                                existing.display_name = name.clone();
-                                if new_photo.is_some() {
-                                    existing.photo = new_photo.clone();
-                                }
-                            })
-                            .or_insert(ContactInfo {
-                                display_name: name.clone(),
-                                photo: new_photo,
-                            });
-                    }
-                }
+            let has_nickname = nickname_photos.contains_key(&key);
+            let contact = contacts.entry(key).or_default();
+            contact.display_name = name;
+            if has_nickname {
+                continue;
+            }
+
+            // Several matching addresses can share the same AddressBook record.
+            let photo = photos.entry(owner).or_insert_with(|| {
+                load_photo(&mut thumbnails, owner, &external_data_dir)
+                    .or_else(|| load_photo(&mut images, owner, &external_data_dir))
+                    .map(Arc::new)
+            });
+            if let Some(photo) = photo {
+                contact.photo = Some(Arc::clone(photo));
             }
         }
     }
@@ -295,7 +284,23 @@ fn load_contacts_from_db(
     Ok(())
 }
 
-fn extract_image_data(raw: Vec<u8>, external_data_dir: &Option<PathBuf>) -> Option<Vec<u8>> {
+fn load_photo(
+    stmt: &mut Statement<'_>,
+    owner: i64,
+    external_data_dir: &Option<PathBuf>,
+) -> Option<Vec<u8>> {
+    stmt.query_row([owner], |row| {
+        Ok(row
+            .get_ref(0)?
+            .as_blob()
+            .ok()
+            .and_then(|raw| extract_image_data(raw, external_data_dir)))
+    })
+    .ok()
+    .flatten()
+}
+
+fn extract_image_data(raw: &[u8], external_data_dir: &Option<PathBuf>) -> Option<Vec<u8>> {
     if raw.is_empty() {
         return None;
     }
@@ -318,7 +323,7 @@ fn extract_image_data(raw: Vec<u8>, external_data_dir: &Option<PathBuf>) -> Opti
                 None
             }
         }
-        _ => Some(raw),
+        _ => Some(raw.to_vec()),
     }
 }
 
@@ -328,6 +333,14 @@ fn format_name(first: Option<&str>, last: Option<&str>) -> String {
         (Some(f), _) if !f.is_empty() => f.to_string(),
         (_, Some(l)) if !l.is_empty() => l.to_string(),
         _ => String::new(),
+    }
+}
+
+pub(super) fn normalize_handle(handle: &str) -> String {
+    if handle.contains('@') {
+        normalize_email(handle)
+    } else {
+        normalize_phone(handle)
     }
 }
 

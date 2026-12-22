@@ -11,6 +11,7 @@ export interface ConversationSummary {
 
 export interface ConversationsResponse {
   conversations: ConversationSummary[];
+  hasMore: boolean;
 }
 
 export interface ConversationShell {
@@ -22,7 +23,6 @@ export interface ConversationShell {
   participantCount: number;
   participantSummary: string;
   hasPhoto: boolean;
-  attachmentCount: number;
   focusMessageId: number | null;
   exportParticipants: ExportParticipant[];
 }
@@ -123,7 +123,7 @@ export interface SearchResponse {
   hasMore: boolean;
   conversationResults: SearchConversationResult[];
   messageResults: SearchMessageResult[];
-  totalMessageCount: number;
+  totalMessageCount?: number;
 }
 
 export interface ConversationAttachments {
@@ -173,6 +173,7 @@ interface ActivityDay {
 }
 
 export interface ConversationInsights {
+  attachmentCount: number;
   contributionGraph: {
     weekdayLabels: string[];
     weeks: { monthLabel: string | null; days: (ActivityDay | null)[] }[];

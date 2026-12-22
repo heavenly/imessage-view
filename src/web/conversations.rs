@@ -48,9 +48,16 @@ pub struct ConversationRow {
     pub has_photo: bool,
 }
 
-pub fn build_conversation_rows(state: &AppState, filter: Option<&str>) -> Vec<ConversationRow> {
-    let conn = state.db.lock().unwrap();
-    let list = queries::conversation_list(&conn, filter).unwrap_or_default();
+pub fn build_conversation_rows(
+    state: &AppState,
+    filter: Option<&str>,
+    before: Option<i64>,
+    limit: Option<u32>,
+) -> Vec<ConversationRow> {
+    let list = {
+        let conn = state.db.lock().unwrap();
+        queries::conversation_list(&conn, filter, before, limit, true).unwrap_or_default()
+    };
 
     list.into_iter()
         .map(|c| {
@@ -651,6 +658,7 @@ pub struct ConversationShellData {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationInsightsData {
+    pub attachment_count: i64,
     pub contribution_graph: ContributionGraph,
     pub avg_their_response: Option<String>,
     pub avg_my_response: Option<String>,
@@ -709,23 +717,32 @@ pub fn build_conversation_shell(
     }
 }
 
+fn is_group_chat(conn: &rusqlite::Connection, conversation_id: i64) -> bool {
+    conn.query_row(
+        "SELECT is_group FROM conversations WHERE id = ?1",
+        [conversation_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
 fn build_conversation_insights_data(
     conn: &rusqlite::Connection,
-    shell: &ConversationShellData,
+    conversation_id: i64,
 ) -> ConversationInsightsData {
-    let contribution_graph = build_contribution_graph(conn, shell.conversation_id, shell.is_group);
+    let is_group = is_group_chat(conn, conversation_id);
+    let contribution_graph = build_contribution_graph(conn, conversation_id, is_group);
     let conversation_started_unix =
-        queries::get_conversation_first_message_unix(conn, shell.conversation_id)
-            .unwrap_or_default();
+        queries::get_conversation_first_message_unix(conn, conversation_id).unwrap_or_default();
 
-    let (avg_their_response, avg_my_response, avg_time_between) = if shell.is_group {
-        let avg = queries::get_avg_time_between_messages(conn, shell.conversation_id)
+    let (avg_their_response, avg_my_response, avg_time_between) = if is_group {
+        let avg = queries::get_avg_time_between_messages(conn, conversation_id)
             .ok()
             .flatten()
             .map(format_duration);
         (None, None, avg)
     } else {
-        let times = queries::get_avg_response_times(conn, shell.conversation_id).ok();
+        let times = queries::get_avg_response_times(conn, conversation_id).ok();
         let their = times
             .as_ref()
             .and_then(|t| t.avg_their_response)
@@ -737,16 +754,18 @@ fn build_conversation_insights_data(
         (their, mine, None)
     };
 
-    let (group_participant_stats, reaction_highlights, hourly_stats) = if shell.is_group {
-        let stats = build_group_participant_stat_views(conn, shell.conversation_id);
-        let reaction_highlights = build_group_reaction_highlights(conn, shell.conversation_id);
+    let (group_participant_stats, reaction_highlights, hourly_stats) = if is_group {
+        let stats = build_group_participant_stat_views(conn, conversation_id);
+        let reaction_highlights = build_group_reaction_highlights(conn, conversation_id);
         (stats, reaction_highlights, vec![])
     } else {
-        let hourly = build_hourly_stat_views(conn, shell.conversation_id);
+        let hourly = build_hourly_stat_views(conn, conversation_id);
         (vec![], vec![], hourly)
     };
 
     ConversationInsightsData {
+        attachment_count: queries::count_conversation_attachments(conn, conversation_id)
+            .unwrap_or_default(),
         contribution_graph,
         avg_their_response,
         avg_my_response,
@@ -779,11 +798,14 @@ fn cache_conversation_insights(
     conversation_id: i64,
     data: &ConversationInsightsData,
 ) {
-    state.conversation_insights_cache.write().unwrap().insert(
+    let mut cache = state.conversation_insights_cache.write().unwrap();
+    let now = Instant::now();
+    cache.retain(|_, entry| entry.expires_at > now);
+    cache.insert(
         conversation_id,
         crate::state::CachedConversationInsights {
             data: data.clone(),
-            expires_at: Instant::now() + CONVERSATION_INSIGHTS_TTL,
+            expires_at: now + CONVERSATION_INSIGHTS_TTL,
         },
     );
 }
@@ -792,14 +814,16 @@ pub async fn insights(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<ConversationInsightsData>, StatusCode> {
+    if let Some(cached) = get_cached_conversation_insights(&state, id) {
+        return Ok(Json(cached));
+    }
     tokio::task::spawn_blocking(move || {
-        let conn = state.db.lock().unwrap();
+        let conn = state.background_db.lock().unwrap();
         let id = canonical_conversation_id(&conn, id);
         if let Some(cached) = get_cached_conversation_insights(&state, id) {
             return Json(cached);
         }
-        let shell = build_conversation_shell(&conn, id);
-        let data = build_conversation_insights_data(&conn, &shell);
+        let data = build_conversation_insights_data(&conn, id);
         cache_conversation_insights(&state, id, &data);
         Json(data)
     })
@@ -1046,13 +1070,7 @@ pub struct MessagesData {
 
 pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) -> MessagesData {
     let conversation_id = canonical_conversation_id(conn, params.conversation_id.unwrap_or(0));
-    let is_group: bool = conn
-        .query_row(
-            "SELECT is_group FROM conversations WHERE id = ?1",
-            [conversation_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let is_group = is_group_chat(conn, conversation_id);
 
     // Determine which mode we're in
     let (raw_messages, has_more, has_newer, page, focus_id) = if let Some(focus) = params.focus {
@@ -1107,7 +1125,8 @@ pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) 
     let message_guids: Vec<String> = raw_messages.iter().map(|m| m.guid.clone()).collect();
     let mut att_map = queries::get_message_attachments(conn, &message_ids).unwrap_or_default();
     let mut reaction_map =
-        queries::get_reactions_for_messages(conn, &message_guids).unwrap_or_default();
+        queries::get_reactions_for_messages(conn, conversation_id, &message_guids)
+            .unwrap_or_default();
 
     let mut messages: Vec<MessageView> = raw_messages
         .into_iter()

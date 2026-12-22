@@ -19,12 +19,15 @@ const ATTACHMENTS_PER_PAGE: u32 = 50;
 #[derive(Deserialize)]
 pub struct ConversationsApiQuery {
     pub filter: Option<String>,
+    pub before: Option<i64>,
+    pub limit: Option<u32>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationsResponse {
     pub conversations: Vec<ConversationRow>,
+    pub has_more: bool,
 }
 
 pub async fn conversations(
@@ -32,14 +35,23 @@ pub async fn conversations(
     Query(params): Query<ConversationsApiQuery>,
 ) -> Json<ConversationsResponse> {
     let filter = params.filter.as_deref().filter(|value| !value.is_empty());
+    let limit = params.limit.map(|n| n.clamp(1, 200));
+    let mut conversations =
+        conversations::build_conversation_rows(&state, filter, params.before, limit.map(|n| n + 1));
+    let has_more = limit.is_some_and(|n| conversations.len() > n as usize);
+    if has_more {
+        conversations.pop();
+    }
     Json(ConversationsResponse {
-        conversations: conversations::build_conversation_rows(&state, filter),
+        conversations,
+        has_more,
     })
 }
 
 #[derive(Deserialize)]
 pub struct ConversationApiQuery {
     pub focus: Option<i64>,
+    pub include_attachment_count: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -47,7 +59,8 @@ pub struct ConversationApiQuery {
 pub struct ConversationResponse {
     #[serde(flatten)]
     shell: ConversationShellData,
-    attachment_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment_count: Option<i64>,
     focus_message_id: Option<i64>,
 }
 
@@ -61,8 +74,9 @@ pub async fn conversation(
     let shell = conversations::build_conversation_shell(&conn, conversation_id);
     Json(ConversationResponse {
         shell,
-        attachment_count: queries::count_conversation_attachments(&conn, conversation_id)
-            .unwrap_or(0),
+        attachment_count: params.include_attachment_count.unwrap_or(true).then(|| {
+            queries::count_conversation_attachments(&conn, conversation_id).unwrap_or_default()
+        }),
         focus_message_id: params.focus,
     })
 }
@@ -96,6 +110,7 @@ pub async fn search_suggestions(
 pub struct SearchApiQuery {
     pub q: Option<String>,
     pub page: Option<u32>,
+    pub include_total: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -128,7 +143,8 @@ pub struct SearchResponse {
     pub has_more: bool,
     pub conversation_results: Vec<SearchConversationHit>,
     pub message_results: Vec<SearchMessageHit>,
-    pub total_message_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_message_count: Option<usize>,
 }
 
 const SEARCH_PAGE_SIZE: usize = 20;
@@ -136,9 +152,16 @@ const SEARCH_PAGE_SIZE: usize = 20;
 pub async fn search(
     State(state): State<AppState>,
     Query(params): Query<SearchApiQuery>,
-) -> Json<SearchResponse> {
+) -> Result<Json<SearchResponse>, axum::http::StatusCode> {
+    tokio::task::spawn_blocking(move || search_page(&state, params))
+        .await
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn search_page(state: &AppState, params: SearchApiQuery) -> Json<SearchResponse> {
     let query = params.q.unwrap_or_default();
     let page = params.page.unwrap_or(0);
+    let include_total = params.include_total.unwrap_or(true);
 
     if query.trim().is_empty() {
         return Json(SearchResponse {
@@ -148,16 +171,15 @@ pub async fn search(
             has_more: false,
             conversation_results: Vec::new(),
             message_results: Vec::new(),
-            total_message_count: 0,
+            total_message_count: include_total.then_some(0),
         });
     }
 
-    let conn = state.db.lock().unwrap();
+    let conn = state.background_db.lock().unwrap();
     let conversation_results = if page == 0 {
-        queries::conversation_list(&conn, Some(query.trim()))
+        queries::conversation_list(&conn, Some(query.trim()), None, Some(20), false)
             .unwrap_or_default()
             .into_iter()
-            .take(20)
             .map(|row| {
                 let name = format_contact_label(row.display_name.as_deref(), row.handle.as_deref());
                 SearchConversationHit {
@@ -174,13 +196,21 @@ pub async fn search(
     };
 
     let offset = page as usize * SEARCH_PAGE_SIZE;
-    let message_results = search::search(&conn, &query, SEARCH_PAGE_SIZE, offset)
-        .unwrap_or_default()
+    let rows = search::search(&conn, &query, SEARCH_PAGE_SIZE + 1, offset).unwrap_or_default();
+    let has_more = rows.len() > SEARCH_PAGE_SIZE;
+    let total_message_count = include_total.then(|| {
+        if !has_more && (page == 0 || !rows.is_empty()) {
+            offset + rows.len()
+        } else {
+            search::search_count(&conn, &query).unwrap_or_default()
+        }
+    });
+    drop(conn);
+    let message_results = rows
         .into_iter()
+        .take(SEARCH_PAGE_SIZE)
         .map(search_message_hit)
         .collect::<Vec<_>>();
-    let total_message_count = search::search_count(&conn, &query).unwrap_or(0);
-    let has_more = offset + message_results.len() < total_message_count;
 
     Json(SearchResponse {
         query,
@@ -265,19 +295,21 @@ pub struct AttachmentsResponse {
 pub async fn attachments(
     State(state): State<AppState>,
     Query(params): Query<AttachmentsApiQuery>,
-) -> Json<AttachmentsResponse> {
+) -> Result<Json<AttachmentsResponse>, axum::http::StatusCode> {
+    tokio::task::spawn_blocking(move || attachment_page(&state, params))
+        .await
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn attachment_page(state: &AppState, params: AttachmentsApiQuery) -> Json<AttachmentsResponse> {
     const PER_PAGE: i64 = 50;
 
     let page = params.page.unwrap_or(1).max(1) as i64;
     let filter = params.filter.as_deref().filter(|value| !value.is_empty());
-    let conn = state.db.lock().unwrap();
+    let conn = state.background_db.lock().unwrap();
     let sync = params.sync.as_deref();
-    let count = |kind| queries::count_attachments(&conn, kind, sync).unwrap_or(0);
-    let total_count = count(None);
-    let image_count = count(Some("image"));
-    let video_count = count(Some("video"));
-    let audio_count = count(Some("audio"));
-    let other_count = count(Some("other"));
+    let (total_count, image_count, video_count, audio_count, other_count) =
+        queries::attachment_counts(&conn, sync).unwrap_or_default();
     let filtered_count = match filter {
         Some("image") => image_count,
         Some("video") => video_count,
@@ -287,11 +319,9 @@ pub async fn attachments(
     };
     let total_pages = ((filtered_count + PER_PAGE - 1) / PER_PAGE) as u32;
     let offset = (page - 1) * PER_PAGE;
-    let attachments = queries::list_attachments(&conn, filter, sync, offset, PER_PAGE)
-        .unwrap_or_default()
-        .into_iter()
-        .map(attachment_response)
-        .collect();
+    let rows = queries::list_attachments(&conn, filter, sync, offset, PER_PAGE).unwrap_or_default();
+    drop(conn);
+    let attachments = rows.into_iter().map(attachment_response).collect();
 
     Json(AttachmentsResponse {
         attachments,
@@ -606,8 +636,10 @@ mod tests {
     }
 
     fn app_state(conn: Connection) -> AppState {
+        let db = Arc::new(Mutex::new(conn));
         AppState {
-            db: Arc::new(Mutex::new(conn)),
+            background_db: Arc::clone(&db),
+            db,
             conversation_insights_cache: Arc::new(RwLock::new(HashMap::new())),
             findmy: None,
         }
@@ -636,7 +668,7 @@ mod tests {
         seed_messages(&conn, 1);
         let state = app_state(conn);
 
-        let rows = conversations::build_conversation_rows(&state, None);
+        let rows = conversations::build_conversation_rows(&state, None, None, None);
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 10);

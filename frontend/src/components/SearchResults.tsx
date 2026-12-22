@@ -27,7 +27,7 @@ export function SearchResults({ query }: { query: string }) {
           <strong>{chat.name}</strong>
         </Link>
       ))}
-      <h3>Messages · {data.totalMessageCount.toLocaleString()}</h3>
+      <h3>Messages{data.totalMessageCount != null && " · " + data.totalMessageCount.toLocaleString()}</h3>
       {[data, ...pages].flatMap((page) => page.messageResults).map((message) => (
         <Link key={message.id} to={`/conversations/${message.conversationId}?focus=${message.id}`} className="result-row">
           <strong>{message.conversationLabel}</strong>
@@ -36,8 +36,8 @@ export function SearchResults({ query }: { query: string }) {
         </Link>
       ))}
       {last.hasMore && (
-        <LoadMore key={last.nextPage} label="More results" load={async () => {
-          const next = await api.search(query, last.nextPage);
+        <LoadMore key={last.nextPage} label="More results" load={async (signal) => {
+          const next = await api.search(query, last.nextPage, signal);
           setPages((current) => [...current, next]);
         }} />
       )}

@@ -88,11 +88,12 @@ const CREATE_MESSAGE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_messages_conversation_date ON messages(conversation_id, date_unix DESC, is_reaction)",
     "CREATE INDEX IF NOT EXISTS idx_messages_conv_sender ON messages(conversation_id, is_from_me, sender_id)",
     "CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_id)",
-    "CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_unix DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_unix)",
     "CREATE INDEX IF NOT EXISTS idx_messages_reaction_target ON messages(conversation_id, associated_message_guid, date_unix, id) WHERE is_reaction = TRUE",
 ];
 
 const CREATE_OTHER_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_conversations_recent ON conversations(last_message_date DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id)",
     "CREATE INDEX IF NOT EXISTS idx_attachments_mime ON attachments(mime_type)",
     "CREATE INDEX IF NOT EXISTS idx_contacts_handle ON contacts(handle)",
@@ -104,10 +105,21 @@ pub fn create_all_tables(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn create_message_indexes(conn: &Connection) -> rusqlite::Result<()> {
-    for idx in CREATE_MESSAGE_INDEXES {
-        conn.execute_batch(idx)?;
+    let tx = conn.unchecked_transaction()?;
+    // The implicit rowid is ascending. Reverse both keys together for newest-first searches.
+    let old_date_index: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_xinfo('idx_messages_date')
+                       WHERE seqno = 0 AND [desc] = 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if old_date_index {
+        tx.execute_batch("DROP INDEX idx_messages_date")?;
     }
-    Ok(())
+    for idx in CREATE_MESSAGE_INDEXES {
+        tx.execute_batch(idx)?;
+    }
+    tx.commit()
 }
 
 pub fn fts_needs_rebuild(conn: &Connection) -> rusqlite::Result<bool> {

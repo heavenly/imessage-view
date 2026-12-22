@@ -40,11 +40,11 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export const api = {
-  conversations(filter?: string) {
-    return requestJson<ConversationsResponse>(withQuery("/api/conversations", { filter }));
+  conversations(before?: number, signal?: AbortSignal) {
+    return requestJson<ConversationsResponse>(withQuery("/api/conversations", { before, limit: 60 }), signal);
   },
-  conversation(id: string | number, focus?: string | number | null) {
-    return requestJson<ConversationShell>(withQuery(`/api/conversations/${id}`, { focus }));
+  conversation(id: string | number, focus?: string | number | null, signal?: AbortSignal) {
+    return requestJson<ConversationShell>(withQuery(`/api/conversations/${id}`, { focus, include_attachment_count: false }), signal);
   },
   messages(
     id: string | number,
@@ -54,31 +54,32 @@ export const api = {
       after?: number | null;
       focus?: string | number | null;
     } = {},
+    signal?: AbortSignal,
   ) {
-    return requestJson<MessagesResponse>(withQuery(`/api/conversations/${id}/messages`, query));
+    return requestJson<MessagesResponse>(withQuery(`/api/conversations/${id}/messages`, query), signal);
   },
   search(q: string, page = 0, signal?: AbortSignal) {
-    return requestJson<SearchResponse>(withQuery("/api/search", { q, page }), signal);
+    return requestJson<SearchResponse>(withQuery("/api/search", { q, page, include_total: page === 0 }), signal);
   },
-  attachments(query: { filter?: string; sync?: string; page?: number } = {}) {
-    return requestJson<AttachmentsResponse>(withQuery("/api/attachments", query));
+  attachments(query: { filter?: string; sync?: string; page?: number } = {}, signal?: AbortSignal) {
+    return requestJson<AttachmentsResponse>(withQuery("/api/attachments", query), signal);
   },
   suggestions(filter: string, q: string, signal: AbortSignal) {
     return requestJson<string[]>(withQuery("/api/search/suggestions", { filter, q }), signal);
   },
-  conversationAttachments(id: number, page: number) {
-    return requestJson<ConversationAttachments>(withQuery(`/api/conversations/${id}/attachments`, { page }));
+  conversationAttachments(id: number, page: number, signal?: AbortSignal) {
+    return requestJson<ConversationAttachments>(withQuery(`/api/conversations/${id}/attachments`, { page }), signal);
   },
-  insights(id: string) {
-    return requestJson<ConversationInsights>(`/api/conversations/${id}/insights`);
+  insights(id: string, signal?: AbortSignal) {
+    return requestJson<ConversationInsights>(`/api/conversations/${id}/insights`, signal);
   },
-  contact(id: string) {
-    return requestJson<ContactInsights>(`/api/contacts/${id}/insights`);
+  contact(id: string, signal?: AbortSignal) {
+    return requestJson<ContactInsights>(`/api/contacts/${id}/insights`, signal);
   },
-  recovery(page: number) {
-    return requestJson<RecoveryResponse>(withQuery("/api/recovery", { page }));
+  recovery(page: number, signal?: AbortSignal) {
+    return requestJson<RecoveryResponse>(withQuery("/api/recovery", { page }), signal);
   },
-  findMy() {
-    return requestJson<FindMyResponse>("/api/findmy");
+  findMy(signal?: AbortSignal) {
+    return requestJson<FindMyResponse>("/api/findmy", signal);
   },
 };

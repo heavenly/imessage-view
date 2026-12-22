@@ -251,126 +251,103 @@ struct MergeConversationRow {
     last_message_date: Option<i64>,
 }
 
-fn merge_key_for_conversation(
+fn prepare_conversation_merges(
     conn: &Connection,
-    conversation_id: i64,
-) -> anyhow::Result<Option<String>> {
-    let conversation = conn
-        .query_row(
-            "SELECT is_group FROM conversations WHERE id = ?1",
-            [conversation_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?;
-
-    let Some(is_group) = conversation else {
-        return Ok(None);
-    };
-
-    let mut stmt = conn.prepare(
-        "SELECT contact_id
-         FROM conversation_participants
-         WHERE conversation_id = ?1
-         ORDER BY contact_id",
-    )?;
-    let participants = stmt
-        .query_map([conversation_id], |row| row.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if participants.is_empty() {
-        return Ok(None);
-    }
-
-    let key = if is_group {
-        participants
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
+    incremental: bool,
+) -> anyhow::Result<HashMap<String, Vec<MergeConversationRow>>> {
+    // Rank names, photos and services by the source dates before moving any messages.
+    let refresh_date = if incremental {
+        "c.id IN (SELECT id FROM temp.changed_conversations)"
     } else {
-        format!("solo:{}", participants[0])
+        "TRUE"
     };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT c.id, c.is_group, c.display_name, c.service, c.group_photo_path,
+                CASE WHEN {refresh_date} THEN (
+                    SELECT MAX(date_unix) FROM messages WHERE conversation_id = c.id
+                ) ELSE c.last_message_date END,
+                CASE WHEN c.is_group THEN GROUP_CONCAT(cp.contact_id ORDER BY cp.contact_id)
+                     ELSE 'solo:' || MIN(cp.contact_id) END,
+                c.participant_count, COUNT(cp.conversation_id)
+         FROM conversations c
+         LEFT JOIN conversation_participants cp ON cp.conversation_id = c.id
+         GROUP BY c.id
+         ORDER BY c.id"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut groups: HashMap<String, Vec<MergeConversationRow>> = HashMap::new();
+    let mut participant_updates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let count = row.get::<_, i64>(8)?;
+        if row.get::<_, Option<i64>>(7)? != Some(count) {
+            participant_updates.push((count, id));
+        }
 
-    Ok(Some(key))
-}
-
-fn refresh_conversation_rollups(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute(
-        "UPDATE conversations
-         SET participant_count = (
-                 SELECT COUNT(*)
-                 FROM conversation_participants cp
-                 WHERE cp.conversation_id = conversations.id
-             ),
-             message_count = (
-                 SELECT COUNT(*)
-                 FROM messages
-                 WHERE messages.conversation_id = conversations.id
-                   AND messages.is_reaction = FALSE
-             ),
-             last_message_date = (
-                 SELECT MAX(date_unix)
-                 FROM messages
-                 WHERE messages.conversation_id = conversations.id
-             )",
-        [],
-    )?;
-
-    Ok(())
-}
-
-pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT id, is_group, display_name, service, group_photo_path, last_message_date
-         FROM conversations
-         ORDER BY id",
-    )?;
-    let conversations = stmt
-        .query_map([], |row| {
-            Ok(MergeConversationRow {
-                id: row.get(0)?,
+        if let Some(key) = row.get::<_, Option<String>>(6)? {
+            groups.entry(key).or_default().push(MergeConversationRow {
+                id,
                 is_group: row.get(1)?,
                 display_name: row.get(2)?,
                 service: row.get(3)?,
                 group_photo_path: row.get(4)?,
                 last_message_date: row.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut grouped_ids: HashMap<String, Vec<i64>> = HashMap::new();
-    for conversation in &conversations {
-        if let Some(key) = merge_key_for_conversation(conn, conversation.id)? {
-            grouped_ids.entry(key).or_default().push(conversation.id);
+            });
         }
     }
 
-    let conversation_by_id: HashMap<i64, &MergeConversationRow> = conversations
-        .iter()
-        .map(|conversation| (conversation.id, conversation))
-        .collect();
+    // Metadata upserts count source handles, which can map to the same contact.
+    let mut update =
+        conn.prepare("UPDATE conversations SET participant_count = ?1 WHERE id = ?2")?;
+    for params in participant_updates {
+        update.execute(params)?;
+    }
+    Ok(groups)
+}
 
+fn refresh_conversation_rollups(conn: &Connection, incremental: bool) -> anyhow::Result<()> {
+    let scope = if incremental {
+        "WHERE id IN (SELECT id FROM temp.changed_conversations)"
+    } else {
+        ""
+    };
+    conn.execute(
+        &format!(
+            "UPDATE conversations
+             SET message_count = (
+                     SELECT COUNT(*) FROM messages
+                     WHERE conversation_id = conversations.id AND is_reaction = FALSE
+                 ),
+                 last_message_date = (
+                     SELECT MAX(date_unix) FROM messages WHERE conversation_id = conversations.id
+                 )
+             {scope}"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
+    finalize_conversations(conn, false)
+}
+
+pub fn finalize_conversations(conn: &Connection, incremental: bool) -> anyhow::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    let groups = prepare_conversation_merges(&tx, incremental)?;
 
-    for ids in grouped_ids.values() {
-        if ids.len() <= 1 {
+    for group in groups.values() {
+        if group.len() <= 1 {
             continue;
         }
 
-        let mut canonical_id = *ids.iter().min().unwrap_or(&ids[0]);
-        if !conversation_by_id.contains_key(&canonical_id) {
-            canonical_id = ids[0];
-        }
-
+        let canonical = &group[0];
+        let canonical_id = canonical.id;
         let mut latest_named: Option<&MergeConversationRow> = None;
         let mut latest_with_photo: Option<&MergeConversationRow> = None;
         let mut latest_service: Option<&MergeConversationRow> = None;
 
-        for id in ids {
-            let Some(conversation) = conversation_by_id.get(id).copied() else {
-                continue;
-            };
-
+        for conversation in group {
             if conversation
                 .display_name
                 .as_ref()
@@ -402,15 +379,18 @@ pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
             }
         }
 
-        for duplicate_id in ids {
-            if *duplicate_id == canonical_id {
-                tx.execute(
-                    "DELETE FROM conversation_aliases WHERE source_conversation_id = ?1",
-                    [*duplicate_id],
-                )?;
-                continue;
-            }
-
+        tx.execute(
+            "DELETE FROM conversation_aliases WHERE source_conversation_id = ?1",
+            [canonical_id],
+        )?;
+        for duplicate in &group[1..] {
+            let duplicate_id = duplicate.id;
+            // Redirect older aliases before deleting their foreign-key target.
+            tx.execute(
+                "UPDATE conversation_aliases SET canonical_conversation_id = ?1
+                 WHERE canonical_conversation_id = ?2",
+                [canonical_id, duplicate_id],
+            )?;
             tx.execute(
                 "INSERT INTO conversation_aliases (source_conversation_id, canonical_conversation_id)
                  VALUES (?1, ?2)
@@ -418,10 +398,16 @@ pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
                  DO UPDATE SET canonical_conversation_id = excluded.canonical_conversation_id",
                 rusqlite::params![duplicate_id, canonical_id],
             )?;
-            tx.execute(
+            let moved = tx.execute(
                 "UPDATE messages SET conversation_id = ?1 WHERE conversation_id = ?2",
-                rusqlite::params![canonical_id, duplicate_id],
+                [canonical_id, duplicate_id],
             )?;
+            if incremental && moved > 0 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO temp.changed_conversations VALUES (?1)",
+                    [canonical_id],
+                )?;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO conversation_participants (conversation_id, contact_id)
                  SELECT ?1, contact_id
@@ -431,24 +417,25 @@ pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
             )?;
             tx.execute(
                 "DELETE FROM conversation_participants WHERE conversation_id = ?1",
-                [*duplicate_id],
+                [duplicate_id],
             )?;
-            tx.execute("DELETE FROM conversations WHERE id = ?1", [*duplicate_id])?;
+            tx.execute("DELETE FROM conversations WHERE id = ?1", [duplicate_id])?;
         }
 
-        let display_name = latest_named.and_then(|conversation| conversation.display_name.clone());
+        let display_name =
+            latest_named.and_then(|conversation| conversation.display_name.as_deref());
         let group_photo_path =
-            latest_with_photo.and_then(|conversation| conversation.group_photo_path.clone());
-        let service = latest_service.and_then(|conversation| conversation.service.clone());
-        let is_group = conversation_by_id
-            .get(&canonical_id)
-            .map(|conversation| conversation.is_group)
-            .unwrap_or(false);
+            latest_with_photo.and_then(|conversation| conversation.group_photo_path.as_deref());
+        let service = latest_service.and_then(|conversation| conversation.service.as_deref());
+        let is_group = canonical.is_group;
 
         tx.execute(
             "UPDATE conversations
              SET display_name = COALESCE(?2, display_name),
                  service = COALESCE(?3, service),
+                 participant_count = (
+                     SELECT COUNT(*) FROM conversation_participants WHERE conversation_id = ?1
+                 ),
                  group_photo_path = CASE WHEN ?4 THEN COALESCE(?5, group_photo_path) ELSE group_photo_path END
              WHERE id = ?1",
             rusqlite::params![canonical_id, display_name, service, is_group, group_photo_path],
@@ -461,8 +448,9 @@ pub fn merge_duplicate_conversations(conn: &Connection) -> anyhow::Result<()> {
         [],
     )?;
 
+    refresh_conversation_rollups(&tx, incremental)?;
+    super::set_rollups_current(&tx, true)?;
     tx.commit()?;
-    refresh_conversation_rollups(conn)?;
 
     Ok(())
 }
@@ -889,6 +877,7 @@ pub fn get_message_attachments(
 
 pub fn get_reactions_for_messages(
     conn: &Connection,
+    conversation_id: i64,
     message_guids: &[String],
 ) -> anyhow::Result<std::collections::HashMap<String, Vec<MessageReaction>>> {
     if message_guids.is_empty() {
@@ -904,17 +893,16 @@ pub fn get_reactions_for_messages(
                 m.reaction_emoji
          FROM messages m
          LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.is_reaction = TRUE
+         WHERE m.conversation_id = ?1
+           AND m.is_reaction = TRUE
            AND m.associated_message_guid IN ({})
-         ORDER BY m.date_unix ASC, m.id ASC",
+         ORDER BY m.associated_message_guid, m.date_unix, m.id",
         placeholders.join(",")
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::types::ToSql> = message_guids
-        .iter()
-        .map(|guid| guid as &dyn rusqlite::types::ToSql)
-        .collect();
+    let mut params: Vec<&dyn ToSql> = vec![&conversation_id];
+    params.extend(message_guids.iter().map(|guid| guid as &dyn ToSql));
 
     let rows = stmt
         .query_map(params.as_slice(), |row| {
@@ -954,8 +942,12 @@ pub struct ConversationListRow {
 pub fn conversation_list(
     conn: &Connection,
     filter: Option<&str>,
+    before: Option<i64>,
+    limit: Option<u32>,
+    include_preview: bool,
 ) -> anyhow::Result<Vec<ConversationListRow>> {
-    let base_sql = "SELECT c.id,
+    let mut stmt = conn.prepare(
+        "SELECT c.id,
                     c.display_name,
                     (SELECT COALESCE(ct.display_name, ct.handle)
                      FROM conversation_participants cp
@@ -965,12 +957,14 @@ pub fn conversation_list(
                     c.is_group,
                     c.last_message_date,
                     c.message_count,
-                     (SELECT SUBSTR(m.body, 1, 80)
+                    CASE WHEN ?4 THEN (
+                      SELECT SUBSTR(m.body, 1, 80)
                       FROM messages m
                       WHERE m.conversation_id = c.id
                         AND m.is_reaction = FALSE
                       ORDER BY m.date_unix DESC
-                      LIMIT 1) AS last_preview,
+                      LIMIT 1
+                    ) END AS last_preview,
                     CASE WHEN c.is_group THEN
                         (c.group_photo_path IS NOT NULL)
                     ELSE
@@ -981,48 +975,38 @@ pub fn conversation_list(
                             LIMIT 1
                         )
                     END AS has_photo
-             FROM conversations c";
-
-    let row_mapper = |row: &rusqlite::Row| {
-        Ok(ConversationListRow {
-            id: row.get(0)?,
-            display_name: row.get(1)?,
-            handle: row.get(2)?,
-            is_group: row.get(3)?,
-            last_message_date: row.get(4)?,
-            message_count: row.get(5)?,
-            last_message_preview: row.get(6)?,
-            has_photo: row.get(7)?,
-        })
-    };
-
-    if let Some(q) = filter {
-        let pattern = format!("%{q}%");
-        let sql = format!(
-            "{base_sql}
-             WHERE c.display_name LIKE ?1
-                OR EXISTS (
+             FROM conversations c
+             WHERE (?2 IS NULL OR
+                    (c.last_message_date IS NOT NULL, IFNULL(c.last_message_date, 0), c.id)
+                    < (SELECT last_message_date IS NOT NULL, IFNULL(last_message_date, 0), id
+                       FROM conversations WHERE id = ?2))
+               AND (?1 IS NULL OR c.display_name LIKE ?1 OR EXISTS (
                     SELECT 1 FROM conversation_participants cp
                     JOIN contacts ct ON ct.id = cp.contact_id
                     WHERE cp.conversation_id = c.id
                       AND (ct.display_name LIKE ?1 OR ct.handle LIKE ?1)
-                )
-             ORDER BY c.last_message_date DESC NULLS LAST"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mapped = stmt.query_map([&pattern], row_mapper)?;
-        let rows = mapped.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    } else {
-        let sql = format!(
-            "{base_sql}
-             ORDER BY c.last_message_date DESC NULLS LAST"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mapped = stmt.query_map([], row_mapper)?;
-        let rows = mapped.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
+               ))
+             ORDER BY c.last_message_date DESC, c.id DESC
+             LIMIT ?3",
+    )?;
+    let pattern = filter.map(|q| format!("%{q}%"));
+    let limit = limit.map(i64::from).unwrap_or(-1);
+    let rows = stmt.query_map(
+        rusqlite::params![pattern, before, limit, include_preview],
+        |row| {
+            Ok(ConversationListRow {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                handle: row.get(2)?,
+                is_group: row.get(3)?,
+                last_message_date: row.get(4)?,
+                message_count: row.get(5)?,
+                last_message_preview: row.get(6)?,
+                has_photo: row.get(7)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 #[derive(Debug, Serialize)]
@@ -1470,14 +1454,28 @@ pub fn get_attachment(conn: &Connection, id: i64) -> anyhow::Result<Option<Attac
     Ok(row)
 }
 
-pub fn count_attachments(
+pub fn attachment_counts(
     conn: &Connection,
-    mime_filter: Option<&str>,
     sync: Option<&str>,
-) -> anyhow::Result<i64> {
-    let filter = attachment_filter(mime_filter, sync);
-    let sql = format!("SELECT COUNT(*) FROM attachments a {filter}");
-    Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
+    let filter = attachment_filter(None, sync);
+    let image = attachment_category_sql("image");
+    let video = attachment_category_sql("video");
+    let audio = attachment_category_sql("audio");
+    let sql = format!(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE {image}), COUNT(*) FILTER (WHERE {video}),
+                COUNT(*) FILTER (WHERE {audio}), COUNT(*) FILTER (WHERE NOT ({image} OR {video} OR {audio}))
+         FROM attachments a {filter}"
+    );
+    Ok(conn.query_row(&sql, [], |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        ))
+    })?)
 }
 
 pub fn conversation_attachments(

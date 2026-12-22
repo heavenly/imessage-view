@@ -54,9 +54,10 @@ pub fn run_import(force_full: bool) -> anyhow::Result<()> {
         db::schema::enable_incremental_fts(&port_db)?;
     }
 
-    let contacts_map = contacts::resolve_contacts();
+    let contacts_map = contacts::resolve_for_handles(&snapshot);
     eprintln!("Resolved {} contacts", contacts_map.len());
 
+    let incremental_rollups = since_rowid.is_some() && db::track_conversation_changes(&port_db)?;
     let message_count =
         messages::import_messages(&snapshot, &mut port_db, contacts_map, since_rowid)
             .map_err(|_| anyhow::anyhow!("message import failed"))?;
@@ -79,16 +80,7 @@ pub fn run_import(force_full: bool) -> anyhow::Result<()> {
         )?;
     }
 
-    // The merge picks the latest name and photo before it computes final counts.
-    if message_count > 0 {
-        port_db.execute(
-            "UPDATE conversations SET last_message_date = (
-                 SELECT MAX(date_unix) FROM messages WHERE conversation_id = conversations.id
-             )",
-            [],
-        )?;
-    }
-    db::queries::merge_duplicate_conversations(&port_db)?;
+    db::queries::finalize_conversations(&port_db, incremental_rollups)?;
 
     eprintln!("{mode} import completed successfully.");
     Ok(())

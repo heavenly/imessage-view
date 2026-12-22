@@ -1,11 +1,13 @@
 import { ArchiveRestore, Ellipsis, MapPin, Monitor, Moon, Paperclip, Sun } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useMatch, useSearchParams } from "react-router-dom";
 
 import { api } from "../api/client";
+import type { ConversationsResponse } from "../api/types";
 import { useAsync } from "../hooks/useAsync";
 import { useTheme } from "../theme/ThemeProvider";
 import { Avatar } from "./Avatar";
+import { LoadMore } from "./LoadMore";
 import { SearchField, useSearchQuery } from "./SearchField";
 import { SearchResults } from "./SearchResults";
 import { EmptyState, ErrorState, LoadingState } from "./StateViews";
@@ -53,13 +55,45 @@ function SidebarActions() {
   );
 }
 
-export function ConversationsSidebar() {
+const ConversationList = memo(function ConversationList() {
   const conversationId = useMatch("/conversations/:id")?.params.id;
+  const { data, error } = useAsync((signal) => api.conversations(undefined, signal), []);
+  const [more, setMore] = useState<ConversationsResponse[]>([]);
+  if (error) return <ErrorState error={error} label="Could not load conversations" />;
+  if (!data) return <LoadingState />;
+  if (!data.conversations.length) return <EmptyState label="No conversations yet" />;
+
+  const last = more[more.length - 1] ?? data;
+  const before = last.conversations[last.conversations.length - 1]?.id;
+  return (
+    <>
+      {[data, ...more].flatMap((page) => page.conversations).map((chat) => (
+        <Link
+          key={chat.id}
+          to={`/conversations/${chat.id}`}
+          className={`conversation-row ${String(chat.id) === conversationId ? "active" : ""}`}
+        >
+          <Avatar initial={chat.initial} label={chat.name} imageUrl={chat.hasPhoto ? `/conversations/${chat.id}/photo` : null} />
+          <span>
+            <strong>{chat.name}</strong>
+            <small>{chat.lastPreview}</small>
+          </span>
+          <time>{chat.relativeDate}</time>
+        </Link>
+      ))}
+      {last.hasMore && <LoadMore key={before} label="More conversations" load={async (signal) => {
+        const page = await api.conversations(before, signal);
+        setMore((pages) => [...pages, page]);
+      }} />}
+    </>
+  );
+});
+
+export function ConversationsSidebar() {
   const [params, setParams] = useSearchParams();
   const home = useMatch("/");
   const [filter, setFilter] = useState(() => home ? params.get("q") ?? params.get("filter") ?? "" : "");
   const query = useSearchQuery(filter);
-  const { data, error, isLoading } = useAsync(() => api.conversations(), []);
 
   return (
     <aside className="conversation-sidebar">
@@ -76,27 +110,7 @@ export function ConversationsSidebar() {
         }} />
       </header>
       <div className="conversation-list">
-        {query ? <SearchResults query={query} key={query} /> : (
-          <>
-            {isLoading && <LoadingState />}
-            {error && <ErrorState error={error} label="Could not load conversations" />}
-            {data?.conversations.length === 0 && <EmptyState label="No conversations yet" />}
-            {data?.conversations.map((chat) => (
-              <Link
-                key={chat.id}
-                to={`/conversations/${chat.id}`}
-                className={`conversation-row ${String(chat.id) === conversationId ? "active" : ""}`}
-              >
-                <Avatar initial={chat.initial} label={chat.name} imageUrl={chat.hasPhoto ? `/conversations/${chat.id}/photo` : null} />
-                <span>
-                  <strong>{chat.name}</strong>
-                  <small>{chat.lastPreview}</small>
-                </span>
-                <time>{chat.relativeDate}</time>
-              </Link>
-            ))}
-          </>
-        )}
+        {query ? <SearchResults query={query} key={query} /> : <ConversationList />}
       </div>
     </aside>
   );

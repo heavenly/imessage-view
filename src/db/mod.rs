@@ -23,13 +23,48 @@ pub fn create_db(path: &Path) -> anyhow::Result<Connection> {
 
 pub fn open_existing(path: &Path) -> anyhow::Result<Connection> {
     let conn = create_db(path)?;
-    queries::merge_duplicate_conversations(&conn)?;
+    if !rollups_current(&conn)? {
+        queries::merge_duplicate_conversations(&conn)?;
+    }
     Ok(conn)
+}
+
+// user_version is zero for legacy archives and stays zero across committed import
+// batches until the merge and rollups commit together.
+fn rollups_current(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("PRAGMA user_version", [], |row| {
+        Ok(row.get::<_, i64>(0)? == 1)
+    })
+}
+
+fn set_rollups_current(conn: &Connection, is_current: bool) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "user_version", is_current)
+}
+
+pub fn track_conversation_changes(conn: &Connection) -> rusqlite::Result<bool> {
+    if !rollups_current(conn)? {
+        return Ok(false);
+    }
+
+    set_rollups_current(conn, false)?;
+    // REPLACE must also report the old conversation, even when FTS will be rebuilt.
+    conn.execute_batch(
+        "PRAGMA recursive_triggers = ON;
+         CREATE TEMP TABLE changed_conversations (id INTEGER PRIMARY KEY);
+         CREATE TEMP TRIGGER track_message_insert AFTER INSERT ON main.messages BEGIN
+             INSERT OR IGNORE INTO changed_conversations VALUES (new.conversation_id);
+         END;
+         CREATE TEMP TRIGGER track_message_delete AFTER DELETE ON main.messages BEGIN
+             INSERT OR IGNORE INTO changed_conversations VALUES (old.conversation_id);
+         END;",
+    )?;
+    Ok(true)
 }
 
 pub fn drop_and_recreate(path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
     set_pragmas(&conn)?;
+    set_rollups_current(&conn, false)?;
     schema::drop_all_tables(&conn)?;
     schema::create_tables_for_full_import(&conn)?;
     Ok(conn)

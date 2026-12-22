@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-export function LoadMore({ label, load }: { label: string; load: () => Promise<void> }) {
+export function LoadMore({ label, load }: { label: string; load: (signal: AbortSignal) => Promise<void> }) {
   const ref = useRef<HTMLButtonElement>(null);
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
 
@@ -14,7 +14,12 @@ export function LoadMore({ label, load }: { label: string; load: () => Promise<v
   }, [status]);
 
   useEffect(() => {
-    if (status === "loading") load().catch(() => setStatus("error"));
+    if (status !== "loading") return;
+    const controller = new AbortController();
+    load(controller.signal).catch(() => {
+      if (!controller.signal.aborted) setStatus("error");
+    });
+    return () => controller.abort();
   }, [status]);
 
   return (

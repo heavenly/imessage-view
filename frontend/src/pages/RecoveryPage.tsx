@@ -8,7 +8,7 @@ import { useAsync } from "../hooks/useAsync";
 export function Recovery() {
   const [params] = useSearchParams();
   const page = Number(params.get("page") ?? "1");
-  const { data, isLoading, error } = useAsync(() => api.recovery(page), [page]);
+  const { data, isLoading, error } = useAsync((signal) => api.recovery(page, signal), [page]);
 
   return (
     <>

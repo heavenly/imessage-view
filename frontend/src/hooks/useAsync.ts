@@ -6,7 +6,7 @@ export interface AsyncState<T> {
   isLoading: boolean;
 }
 
-export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: DependencyList): AsyncState<T> {
+export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: DependencyList, enabled = true): AsyncState<T> {
   const [state, setState] = useState<AsyncState<T>>({
     data: null,
     error: null,
@@ -14,6 +14,7 @@ export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: D
   });
 
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
 
     setState({ data: null, error: null, isLoading: true });
@@ -32,7 +33,7 @@ export function useAsync<T>(loader: (signal: AbortSignal) => Promise<T>, deps: D
     return () => {
       controller.abort();
     };
-  }, deps);
+  }, [enabled, ...deps]);
 
   return state;
 }

@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
+use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -71,6 +72,8 @@ fn serve(findmy_key: Option<PathBuf>, findmy_db: Option<PathBuf>) -> anyhow::Res
     }
 
     let conn = db::open_existing(&db_path)?;
+    let background_db = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    background_db.pragma_update(None, "cache_size", -32_000)?;
     let findmy = findmy_key
         .map(|key_path| findmy::FindMyConfig::new(key_path, findmy_db))
         .transpose()?
@@ -78,6 +81,7 @@ fn serve(findmy_key: Option<PathBuf>, findmy_db: Option<PathBuf>) -> anyhow::Res
 
     let state = state::AppState {
         db: Arc::new(Mutex::new(conn)),
+        background_db: Arc::new(Mutex::new(background_db)),
         conversation_insights_cache: Arc::new(RwLock::new(HashMap::new())),
         findmy,
     };

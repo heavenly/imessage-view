@@ -35,7 +35,7 @@ function Moments({ title, rows, chat }: { title: string; rows: ContactMoment[]; 
 }
 
 export function ContactDetails({ id }: { id: string }) {
-  const { data, isLoading, error } = useAsync(() => api.contact(id), [id]);
+  const { data, isLoading, error } = useAsync((signal) => api.contact(id, signal), [id]);
   if (error) return <ErrorState error={error} label="Could not load contact insights" />;
   if (isLoading || !data) return <LoadingState label="Loading contact insights…" />;
 

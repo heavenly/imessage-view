@@ -210,28 +210,36 @@ fn map_search_result_row(row: &Row) -> rusqlite::Result<SearchResult> {
 }
 
 fn build_fts_search_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = format!(
-        "SELECT m.id, m.body, m.date_unix, m.is_from_me, m.conversation_id,
-                {CONVERSATION_NAME} AS conversation_name,
-                ct.display_name AS sender_name, ct.handle AS sender_handle,
-                highlight(messages_fts, 0, char(1), char(2)) AS highlighted
-         FROM messages_fts
-         JOIN messages m ON m.id = messages_fts.rowid
-         JOIN conversations c ON c.id = m.conversation_id
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE messages_fts MATCH ",
-    );
     let mut params: Vec<Box<dyn ToSql>> = Vec::new();
     let body_query = escape_fts_query(parsed.body_query.as_deref().unwrap_or_default());
     let body_placeholder = push_param(&mut params, body_query);
-    sql.push_str(&body_placeholder);
-    append_common_filters(&mut sql, &mut params, parsed);
-    sql.push_str(" ORDER BY m.date_unix DESC, m.id DESC");
+    let mut filters = String::new();
+    append_common_filters(&mut filters, &mut params, parsed);
     let limit_placeholder = next_placeholder(params.len() + 1);
     let offset_placeholder = next_placeholder(params.len() + 2);
-    sql.push_str(&format!(
-        " LIMIT {limit_placeholder} OFFSET {offset_placeholder}"
-    ));
+
+    // Drive the page from FTS for rare terms, then repeat MATCH by rowid for highlight().
+    let sql = format!(
+        "WITH page AS MATERIALIZED (
+             SELECT m.id
+             FROM messages_fts
+             CROSS JOIN messages m ON m.id = messages_fts.rowid
+             WHERE messages_fts MATCH {body_placeholder}{filters}
+             ORDER BY m.date_unix DESC, m.id DESC
+             LIMIT {limit_placeholder} OFFSET {offset_placeholder}
+         )
+         SELECT m.id, m.body, m.date_unix, m.is_from_me, m.conversation_id,
+                {CONVERSATION_NAME} AS conversation_name,
+                ct.display_name AS sender_name, ct.handle AS sender_handle,
+                highlight(messages_fts, 0, char(1), char(2)) AS highlighted
+         FROM page
+         CROSS JOIN messages_fts ON messages_fts.rowid = page.id
+         JOIN messages m ON m.id = page.id
+         JOIN conversations c ON c.id = m.conversation_id
+         LEFT JOIN contacts ct ON ct.id = m.sender_id
+         WHERE messages_fts MATCH {body_placeholder}
+         ORDER BY m.date_unix DESC, m.id DESC"
+    );
     (sql, params)
 }
 
@@ -272,8 +280,6 @@ fn build_fts_count_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn ToS
         "SELECT COUNT(*)
          FROM messages_fts
          JOIN messages m ON m.id = messages_fts.rowid
-         JOIN conversations c ON c.id = m.conversation_id
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
          WHERE messages_fts MATCH ",
     );
     let mut params: Vec<Box<dyn ToSql>> = Vec::new();
@@ -288,13 +294,7 @@ fn build_non_fts_count_query(
     parsed: &ParsedSearchQuery,
     include_body_filter: bool,
 ) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = String::from(
-        "SELECT COUNT(*)
-         FROM messages m
-         JOIN conversations c ON c.id = m.conversation_id
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE 1 = 1",
-    );
+    let mut sql = String::from("SELECT COUNT(*) FROM messages m WHERE 1 = 1");
     let mut params: Vec<Box<dyn ToSql>> = Vec::new();
     if include_body_filter {
         if let Some(body_query) = parsed.body_query.as_deref() {

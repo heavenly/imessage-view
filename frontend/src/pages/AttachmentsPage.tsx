@@ -16,7 +16,7 @@ export function Attachments() {
   const filter = params.get("filter") ?? "";
   const sync = params.get("sync") ?? "";
   const page = Number(params.get("page") ?? "1");
-  const { data, isLoading, error } = useAsync(() => api.attachments({ filter, sync, page }), [filter, sync, page]);
+  const { data, isLoading, error } = useAsync((signal) => api.attachments({ filter, sync, page }, signal), [filter, sync, page]);
 
   function update(key: string, value: string) {
     if (value) params.set(key, value);

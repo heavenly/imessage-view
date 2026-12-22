@@ -36,7 +36,7 @@ export function ConversationDetails({ chat, insights, onClose }: Props) {
           <div className="detail-links">
             <button onClick={() => setSection("files")}>
               <Paperclip size={18} /> Attachments
-              <small>{chat.attachmentCount.toLocaleString()}</small>
+              {data && <small>{data.attachmentCount.toLocaleString()}</small>}
               <ChevronRight size={16} />
             </button>
             {!chat.isGroup && chat.primaryContactId && (
@@ -126,7 +126,7 @@ export function ConversationDetails({ chat, insights, onClose }: Props) {
 
 function ConversationFiles({ id }: { id: number }) {
   const [preview, setPreview] = useState<Attachment | null>(null);
-  const { data, error } = useAsync(() => api.conversationAttachments(id, 0), [id]);
+  const { data, error } = useAsync((signal) => api.conversationAttachments(id, 0, signal), [id]);
   const [more, setMore] = useState<ListedAttachment[]>([]);
   const [page, setPage] = useState(1);
   const [done, setDone] = useState(false);
@@ -143,8 +143,8 @@ function ConversationFiles({ id }: { id: number }) {
         ))}
       </div>
       {data.hasMore && !done && (
-        <LoadMore key={page} label="More attachments" load={async () => {
-          const next = await api.conversationAttachments(id, page);
+        <LoadMore key={page} label="More attachments" load={async (signal) => {
+          const next = await api.conversationAttachments(id, page, signal);
           setMore((current) => [...current, ...next.attachments]);
           setPage(next.page + 1);
           setDone(!next.hasMore);

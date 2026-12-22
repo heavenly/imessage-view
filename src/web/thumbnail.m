@@ -2,14 +2,14 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 
-static NSData *encodeJPEG(CGImageRef image) {
+static NSData *encodeJPEG(CGImageRef image, bool inlinePhoto) {
     NSMutableData *data = [NSMutableData data];
     CGImageDestinationRef destination = CGImageDestinationCreateWithData(
         (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
     if (!destination) return nil;
 
     NSDictionary *options = @{
-        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.8
+        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: inlinePhoto ? @0.9 : @0.8
     };
     CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)options);
     bool success = CGImageDestinationFinalize(destination);
@@ -17,7 +17,7 @@ static NSData *encodeJPEG(CGImageRef image) {
     return success ? data : nil;
 }
 
-static NSData *imageThumbnail(CFURLRef url, uint32_t size) {
+static NSData *imageThumbnail(CFURLRef url, uint32_t size, bool inlinePhoto) {
     CGImageSourceRef source = CGImageSourceCreateWithURL(url, NULL);
     if (!source) return nil;
 
@@ -31,12 +31,22 @@ static NSData *imageThumbnail(CFURLRef url, uint32_t size) {
     if (@available(macOS 10.14, *)) {
         index = CGImageSourceGetPrimaryImageIndex(source);
     }
+    if (inlinePhoto) {
+        NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
+        NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+        if (!properties || CGImageSourceGetCount(source) != 1 ||
+            ![@[@"public.jpeg", @"public.heic", @"public.heif", @"public.png"] containsObject:type] ||
+            [properties[(__bridge NSString *)kCGImagePropertyHasAlpha] boolValue]) {
+            CFRelease(source);
+            return nil;
+        }
+    }
     CGImageRef image = CGImageSourceCreateThumbnailAtIndex(
         source, index, (__bridge CFDictionaryRef)options);
     CFRelease(source);
     if (!image) return nil;
 
-    NSData *data = encodeJPEG(image);
+    NSData *data = encodeJPEG(image, inlinePhoto);
     CGImageRelease(image);
     return data;
 }
@@ -57,7 +67,7 @@ static NSData *videoThumbnail(NSURL *url, uint32_t size) {
         [generator generateCGImagesAsynchronouslyForTimes:@[time]
             completionHandler:^(__unused CMTime requested, CGImageRef frame, __unused CMTime actual,
                                 AVAssetImageGeneratorResult result, __unused NSError *error) {
-                if (result == AVAssetImageGeneratorSucceeded && frame) jpeg = encodeJPEG(frame);
+                if (result == AVAssetImageGeneratorSucceeded && frame) jpeg = encodeJPEG(frame, false);
                 dispatch_semaphore_signal(done);
             }];
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
@@ -69,10 +79,10 @@ static NSData *videoThumbnail(NSURL *url, uint32_t size) {
     return nil;
 }
 
-CFDataRef imessage_create_thumbnail(CFURLRef url, bool isVideo, uint32_t size) {
+CFDataRef imessage_create_thumbnail(CFURLRef url, bool isVideo, uint32_t size, bool inlinePhoto) {
     @autoreleasepool {
         NSData *jpeg = isVideo ? videoThumbnail((__bridge NSURL *)url, size)
-                               : imageThumbnail(url, size);
+                               : imageThumbnail(url, size, inlinePhoto);
         return (__bridge_retained CFDataRef)jpeg;
     }
 }

@@ -34,9 +34,9 @@ export function ConversationPage() {
 function ConversationPanel({ id, focus }: { id: string; focus: string | null }) {
   const [dialog, setDialog] = useState<"details" | "export" | null>(null);
   const [preview, setPreview] = useState<Attachment | null>(null);
-  const { data: chat, error } = useAsync(() => api.conversation(id, focus), [id, focus]);
-  const messages = useAsync(() => api.messages(id, { focus }), [id, focus]);
-  const insights = useAsync(() => api.insights(id), [id]);
+  const { data: chat, error } = useAsync((signal) => api.conversation(id, focus, signal), [id, focus]);
+  const messages = useAsync((signal) => api.messages(id, { focus }, signal), [id, focus]);
+  const insights = useAsync((signal) => api.insights(id, signal), [id], dialog === "details");
 
   const back = (
     <Link className="mobile-back" to="/" aria-label="Back to messages" title="Back to messages">

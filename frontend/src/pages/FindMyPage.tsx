@@ -1,5 +1,6 @@
-import { LocateFixed, Minus, Plus, RefreshCw } from "lucide-react";
+import { ChevronLeft, LocateFixed, Minus, Plus, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 
 import { api } from "../api/client";
 import type { FindMyResponse, FriendLocation } from "../api/types";
@@ -29,17 +30,27 @@ function distanceLabel(distance: number) {
 }
 
 export function FindMyPage() {
+  const { state } = useLocation();
   const [revision, setRevision] = useState(0);
   const { data, error, isLoading } = useAsync(api.findMy, [revision]);
   const refresh = () => setRevision((n) => n + 1);
 
-  if (isLoading) return <LoadingState label="Loading Find My…" />;
-  if (error) return <ErrorState error={error} />;
+  const back = (
+    <Link className="text-link" to={state?.from ?? "/"} title="Back to messages" aria-label="Back to messages">
+      <ChevronLeft size={24} />
+    </Link>
+  );
+  if (isLoading || !data) return (
+    <main className="main-panel">
+      <header className="page-header horizontal">{back}<h2>Find My</h2></header>
+      {error ? <ErrorState error={error} /> : <LoadingState label="Loading Find My…" />}
+    </main>
+  );
 
-  return data && <LocationView data={data} refresh={refresh} />;
+  return <LocationView data={data} refresh={refresh} back={back} />;
 }
 
-function LocationView({ data, refresh }: { data: FindMyResponse; refresh: () => void }) {
+function LocationView({ data, refresh, back }: { data: FindMyResponse; refresh: () => void; back: React.ReactNode }) {
   const [selected, setSelected] = useState<FriendLocation | null>(null);
   const [current, setCurrent] = useState<Coordinates | null>(null);
   const [locateError, setLocateError] = useState("");
@@ -70,6 +81,7 @@ function LocationView({ data, refresh }: { data: FindMyResponse; refresh: () => 
     <main className="find-my">
       <aside>
         <header className="page-header horizontal">
+          {back}
           <div><h2>Find My</h2><small>{data.updatedAt}</small></div>
           <button className="icon-button" title="Refresh" onClick={refresh}><RefreshCw size={18} /></button>
         </header>

@@ -62,6 +62,7 @@ export interface ListedAttachment extends Attachment {
 export interface Reaction {
   glyph: string;
   title: string;
+  isFromMe: boolean;
   isTextual: boolean;
   isHaha: boolean;
 }

@@ -1,14 +1,18 @@
-import { ChevronLeft } from "lucide-react";
+import { ChevronLeft, ChevronRight, Paperclip, UserRound } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
-import type { ConversationInsights, ConversationShell } from "../api/types";
-import type { AsyncState } from "../hooks/useAsync";
+import { api } from "../api/client";
+import type { Attachment, ConversationInsights, ConversationShell, ListedAttachment } from "../api/types";
+import { useAsync, type AsyncState } from "../hooks/useAsync";
 import { ContactDetails } from "../pages/ContactPage";
 import { ActivityChart } from "./ActivityChart";
+import { AttachmentCard } from "./AttachmentCard";
 import { Avatar } from "./Avatar";
+import { LoadMore } from "./LoadMore";
+import { MediaPreviewModal } from "./MediaPreviewModal";
 import { Modal } from "./Modal";
-import { ErrorState, LoadingState } from "./StateViews";
+import { EmptyState, ErrorState, LoadingState } from "./StateViews";
 
 interface Props {
   chat: ConversationShell;
@@ -17,20 +21,31 @@ interface Props {
 }
 
 export function ConversationDetails({ chat, insights, onClose }: Props) {
-  const [contact, setContact] = useState<number | null>(null);
+  const [section, setSection] = useState<"files" | number | null>(null);
+  const title = section === "files" ? "Attachments" : section !== null ? "Contact insights" : chat.contactName;
   const { data, error, isLoading } = insights;
   return (
-    <Modal title={contact ? "Contact insights" : chat.contactName} onClose={onClose}>
-      {contact ? (
+    <Modal title={title} onClose={onClose}>
+      {section !== null ? (
         <>
-          <button className="text-link" onClick={() => setContact(null)}><ChevronLeft size={16} /> Details</button>
-          <ContactDetails id={String(contact)} />
+          <button className="text-link" onClick={() => setSection(null)}><ChevronLeft size={16} /> Details</button>
+          {section === "files" ? <ConversationFiles id={chat.conversationId} /> : <ContactDetails id={String(section)} />}
         </>
       ) : (
         <div className="insights">
-          {!chat.isGroup && chat.primaryContactId && (
-            <button className="button" onClick={() => setContact(chat.primaryContactId)}>Contact insights</button>
-          )}
+          <div className="detail-links">
+            <button onClick={() => setSection("files")}>
+              <Paperclip size={18} /> Attachments
+              <small>{chat.attachmentCount.toLocaleString()}</small>
+              <ChevronRight size={16} />
+            </button>
+            {!chat.isGroup && chat.primaryContactId && (
+              <button onClick={() => setSection(chat.primaryContactId)}>
+                <UserRound size={18} /> Contact insights
+                <ChevronRight size={16} />
+              </button>
+            )}
+          </div>
           {isLoading && <LoadingState />}
           {error && <ErrorState error={error} />}
           {data && (
@@ -75,7 +90,7 @@ export function ConversationDetails({ chat, insights, onClose }: Props) {
                       key={i}
                       className="person"
                       disabled={!person.contactId}
-                      onClick={() => setContact(person.contactId)}
+                      onClick={() => setSection(person.contactId)}
                     >
                       <Avatar initial={person.initial} label={person.name}
                         imageUrl={person.hasPhoto ? `/contacts/${person.contactId}/photo` : null} />
@@ -106,5 +121,36 @@ export function ConversationDetails({ chat, insights, onClose }: Props) {
         </div>
       )}
     </Modal>
+  );
+}
+
+function ConversationFiles({ id }: { id: number }) {
+  const [preview, setPreview] = useState<Attachment | null>(null);
+  const { data, error } = useAsync(() => api.conversationAttachments(id, 0), [id]);
+  const [more, setMore] = useState<ListedAttachment[]>([]);
+  const [page, setPage] = useState(1);
+  const [done, setDone] = useState(false);
+
+  if (error) return <ErrorState error={error} />;
+  if (!data) return <LoadingState />;
+  if (!data.attachments.length) return <EmptyState label="No attachments found" />;
+
+  return (
+    <section className="files-view">
+      <div className="attachment-grid">
+        {[...data.attachments, ...more].map((file) => (
+          <AttachmentCard key={file.id} attachment={file} onPreview={setPreview} />
+        ))}
+      </div>
+      {data.hasMore && !done && (
+        <LoadMore key={page} label="More attachments" load={async () => {
+          const next = await api.conversationAttachments(id, page);
+          setMore((current) => [...current, ...next.attachments]);
+          setPage(next.page + 1);
+          setDone(!next.hasMore);
+        }} />
+      )}
+      {preview && <MediaPreviewModal attachment={preview} onClose={() => setPreview(null)} />}
+    </section>
   );
 }

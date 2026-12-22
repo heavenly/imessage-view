@@ -66,7 +66,7 @@ export const api = {
   suggestions(filter: string, q: string, signal: AbortSignal) {
     return requestJson<string[]>(withQuery("/api/search/suggestions", { filter, q }), signal);
   },
-  conversationAttachments(id: string, page: number) {
+  conversationAttachments(id: number, page: number) {
     return requestJson<ConversationAttachments>(withQuery(`/api/conversations/${id}/attachments`, { page }));
   },
   insights(id: string) {

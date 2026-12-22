@@ -3,13 +3,19 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { api } from "../api/client";
-import type { Attachment, MessagesResponse } from "../api/types";
+import type { Attachment, Message, MessageGroup, MessagesResponse } from "../api/types";
 import { AttachmentCard, Thumbnail } from "./AttachmentCard";
 import { Avatar } from "./Avatar";
 import { LoadMore } from "./LoadMore";
 import { EmptyState } from "./StateViews";
+import { Tapbacks } from "./Tapbacks";
 
 type Preview = (attachment: Attachment) => void;
+
+function bubbleClass(message: Message, next?: Message) {
+  const breakAfter = message.mediaAttachments.length || next?.isMediaOnly || next?.reactions.length;
+  return breakAfter ? "bubble break-after" : "bubble";
+}
 
 function Photos({ photos, onPreview }: { photos: Attachment[]; onPreview: Preview }) {
   const [index, setIndex] = useState(0);
@@ -38,9 +44,17 @@ function Photos({ photos, onPreview }: { photos: Attachment[]; onPreview: Previe
           ))}
         </div>
       ) : active.fileExists ? (
-        <Thumbnail key={active.id} attachment={active} onPreview={onPreview} />
+        <Thumbnail key={active.id} attachment={active} onPreview={onPreview} inlinePhoto />
       ) : <span className="muted">Photo unavailable</span>}
     </div>
+  );
+}
+
+// A page boundary can split one sender's run across two API groups.
+function sameSender(group: MessageGroup, other?: MessageGroup) {
+  if (!other || group.isFromMe !== other.isFromMe) return false;
+  return group.isFromMe || (
+    group.senderId === other.senderId && group.messages[0].senderName === other.messages[0].senderName
   );
 }
 
@@ -48,6 +62,7 @@ export function MessagesView({ initial, onPreview }: { initial: MessagesResponse
   const [data, setData] = useState(initial);
   const [away, setAway] = useState(false);
   const scroller = useRef<HTMLElement>(null);
+  const atBottom = useRef(initial.focusId == null);
   const anchor = useRef<{ row: Element; top: number } | null>(null);
   const navigate = useNavigate();
   const { conversationId, focusId, hasMore, hasNewer, firstMessageId, lastMessageId } = data;
@@ -95,46 +110,64 @@ export function MessagesView({ initial, onPreview }: { initial: MessagesResponse
       <section
         className="messages-view"
         ref={scroller}
-        onScroll={({ currentTarget: view }) => setAway(view.scrollHeight - view.scrollTop - view.clientHeight > 250)}
+        onScroll={({ currentTarget: view }) => {
+          const remaining = view.scrollHeight - view.scrollTop - view.clientHeight;
+          atBottom.current = remaining < 1;
+          setAway(remaining > 250);
+        }}
+        onLoadCapture={({ currentTarget: view, target }) => {
+          if (atBottom.current && target instanceof HTMLImageElement && target.closest(".photos")) {
+            view.scrollTop = view.scrollHeight;
+          }
+        }}
       >
         {hasMore && <LoadMore key={"before-" + firstMessageId} label="Load older messages" load={() => load(true)} />}
-        {data.groups.map((group) => {
+        {data.groups.map((group, index) => {
           const first = group.messages[0];
           const showSender = !group.isFromMe && data.isGroup;
           const photo = first.hasSenderPhoto ? `/contacts/${first.senderId}/photo` : null;
           const date = group.dateSeparator !== lastDate ? group.dateSeparator : null;
           if (date) lastDate = date;
+          const next = data.groups[index + 1];
+          const startsRun = date !== null || !sameSender(group, data.groups[index - 1]);
+          const endsRun = !sameSender(group, next) || (next.dateSeparator !== null && next.dateSeparator !== lastDate);
+          const nextInRun = endsRun ? undefined : next.messages[0];
+          const name = first.senderName || "Unknown";
           return (
-            <div key={first.id} className="message-group">
+            <div
+              key={first.id}
+              className={`message-group${showSender ? " with-sender" : ""}${endsRun ? " run-end" : ""}`}
+            >
               {date && <div className="date-separator">{date}</div>}
-              {showSender && (
+              {showSender && startsRun && (
                 <div className="sender">
-                  <Avatar initial={first.senderInitial ?? "?"} label={first.senderName ?? "Unknown"} imageUrl={photo} />
-                  {first.senderId ? <Link to={`/contacts/${first.senderId}`}>{first.senderName}</Link> : first.senderName}
+                  {first.senderId ? <Link to={`/contacts/${first.senderId}`}>{name}</Link> : name}
                 </div>
               )}
-              {group.messages.map((message) => (
+              {showSender && endsRun && (
+                <Avatar initial={first.senderInitial ?? "?"} label={name} imageUrl={photo} />
+              )}
+              {group.messages.map((message, i) => (
                 <article
                   key={message.id}
                   data-message-id={message.id}
                   className={`message-row ${message.isFromMe ? "from-me" : "from-them"} ${message.id === focusId ? "focused" : ""}`}
                 >
                   <div className="message-stack">
-                    {message.bodyHtml && <div className="bubble" dangerouslySetInnerHTML={{ __html: message.bodyHtml }} />}
+                    {message.reactions.length > 0 && <Tapbacks reactions={message.reactions} />}
+                    {message.bodyHtml && (
+                      <div
+                        className={bubbleClass(message, group.messages[i + 1] ?? nextInRun)}
+                        dangerouslySetInnerHTML={{ __html: message.bodyHtml }}
+                      />
+                    )}
                     {message.mediaAttachments.length > 0 && <Photos photos={message.mediaAttachments} onPreview={onPreview} />}
                     {message.fileAttachments.map((file) => file.isSticker && file.fileExists && file.isImage ?
                       <Thumbnail key={file.id} attachment={file} onPreview={onPreview} /> :
                       <AttachmentCard key={file.id} attachment={file} onPreview={onPreview} />
                     )}
-                    {message.reactions.length > 0 && (
-                      <div className="reactions" aria-label="Reactions">
-                        {message.reactions.map((reaction, i) => (
-                          <span key={i} title={reaction.title}>{reaction.glyph}</span>
-                        ))}
-                      </div>
-                    )}
-                    <time>{message.timeFormatted}</time>
                   </div>
+                  <time>{message.timeFormatted}</time>
                 </article>
               ))}
             </div>

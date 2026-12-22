@@ -18,13 +18,13 @@ export function useSearchQuery(value: string) {
 }
 
 interface Props {
-  id: string;
   value: string;
   onChange: (value: string) => void;
-  autoFocus?: boolean;
 }
 
-export function SearchField({ id, value, onChange, autoFocus }: Props) {
+const id = "sidebar-search";
+
+export function SearchField({ value, onChange }: Props) {
   const input = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(-1);
@@ -64,7 +64,7 @@ export function SearchField({ id, value, onChange, autoFocus }: Props) {
 
   useEffect(() => {
     document.getElementById(id + "-option-" + selected)?.scrollIntoView({ block: "nearest" });
-  }, [id, selected]);
+  }, [selected]);
 
   function update(tokens: string[], rest: string, show: boolean) {
     onChange([...tokens, rest].join(" "));
@@ -108,7 +108,6 @@ export function SearchField({ id, value, onChange, autoFocus }: Props) {
           role="combobox"
           type="search"
           value={text}
-          autoFocus={autoFocus}
           autoComplete="off"
           spellCheck={false}
           placeholder={chips.length ? "" : "Search"}

@@ -22,7 +22,7 @@ export function Modal({
       ref={ref}
       className="modal"
       aria-label={title}
-      onCancel={onClose}
+      onCancel={(event) => { if (event.target === event.currentTarget) onClose(); }}
       onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
     >
       <div>

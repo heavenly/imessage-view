@@ -871,6 +871,7 @@ pub struct AttachmentView {
 pub struct ReactionView {
     pub glyph: String,
     pub title: String,
+    pub is_from_me: bool,
     pub is_textual: bool,
     pub is_haha: bool,
 }
@@ -990,6 +991,7 @@ fn reaction_view(reaction: &queries::MessageReaction) -> Option<ReactionView> {
     Some(ReactionView {
         glyph: glyph.to_string(),
         title: title.to_string(),
+        is_from_me: reaction.is_from_me,
         is_textual,
         is_haha: reaction.reaction_type == 2003,
     })
@@ -1019,7 +1021,9 @@ fn build_reactions(reactions: Vec<queries::MessageReaction>) -> Vec<ReactionView
     }
 
     let mut resolved: Vec<ReactionView> = by_sender.into_values().collect();
-    resolved.sort_by(|left, right| left.title.cmp(&right.title));
+    resolved.sort_by(|a, b| {
+        (a.is_from_me, &a.title, &a.glyph).cmp(&(b.is_from_me, &b.title, &b.glyph))
+    });
     resolved
 }
 

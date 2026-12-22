@@ -9,7 +9,7 @@ interface Props {
   onPreview: (attachment: Attachment) => void;
 }
 
-export function Thumbnail({ attachment, onPreview }: Props) {
+export function Thumbnail({ attachment, onPreview, inlinePhoto }: Props & { inlinePhoto?: boolean }) {
   const [failed, setFailed] = useState(false);
   const Icon = attachment.isImage ? Image : attachment.isVideo ? Play : attachment.isAudio ? Music : File;
   const canPreview = attachment.fileExists && (attachment.isImage || attachment.isVideo);
@@ -22,13 +22,18 @@ export function Thumbnail({ attachment, onPreview }: Props) {
       disabled={!canPreview}
     >
       {canPreview && !failed ? (
-        <img src={attachment.thumbnailUrl} alt={attachment.displayName} loading="lazy" onError={() => setFailed(true)} />
+        <img
+          src={inlinePhoto ? attachment.previewUrl : attachment.thumbnailUrl}
+          alt={attachment.displayName}
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
       ) : <Icon size={22} />}
     </button>
   );
 }
 
-export function AttachmentCard({ attachment, onPreview }: Props) {
+export function AttachmentCard({ attachment, onPreview, showConversation }: Props & { showConversation?: boolean }) {
   const listed = "syncStatus" in attachment ? attachment : null;
   return (
     <article className={attachment.fileExists ? "attachment-card" : "attachment-card missing"}>
@@ -37,7 +42,7 @@ export function AttachmentCard({ attachment, onPreview }: Props) {
         <strong title={attachment.displayName}>{attachment.displayName}</strong>
         <span>{attachment.size} · {attachment.mimeType || "file"}</span>
         {listed && <span>{listed.date} · {listed.syncStatus === "icloud" ? "iCloud" : listed.syncStatus}</span>}
-        {listed?.conversationId && (
+        {showConversation && listed?.conversationId && (
           <Link to={`/conversations/${listed.conversationId}`}>{listed.conversationName || "Conversation"}</Link>
         )}
         {!attachment.fileExists && <em>File unavailable</em>}

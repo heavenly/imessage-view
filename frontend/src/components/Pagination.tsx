@@ -1,10 +1,11 @@
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 
 export function Pagination({ page, totalPages }: { page: number; totalPages: number }) {
+  const { state } = useLocation();
   const [params, setParams] = useSearchParams();
   function go(next: number) {
     params.set("page", String(next));
-    setParams(params);
+    setParams(params, { replace: true, state });
   }
 
   if (totalPages <= 1 && page === 1) return null;

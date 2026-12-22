@@ -43,17 +43,10 @@ pub fn format_contact_label(display_name: Option<&str>, handle: Option<&str>) ->
         .unwrap_or_else(|| "Unknown".to_string())
 }
 
-pub fn format_contact_list(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(|value| format_contact_value(value))
-        .collect()
-}
-
-pub fn format_group_participant_summary(participants: &[String]) -> String {
+pub fn format_group_participant_summary(participants: &[impl std::fmt::Display]) -> String {
     match participants {
         [] => String::new(),
-        [first] => first.clone(),
+        [first] => first.to_string(),
         [first, second] => format!("{first} and {second}"),
         [first, second, rest @ ..] => {
             let other_count = rest.len();
@@ -63,21 +56,22 @@ pub fn format_group_participant_summary(participants: &[String]) -> String {
     }
 }
 
-pub fn format_conversation_name(
-    display_name: Option<&str>,
-    participant_names: &[String],
-) -> String {
-    display_name
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| {
-            if participant_names.is_empty() {
-                "Unknown".to_string()
-            } else {
-                format_contact_list(participant_names).join(", ")
-            }
-        })
+pub fn format_conversation_name(display_name: Option<&str>, participant_names: &[&str]) -> String {
+    match display_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None if participant_names.is_empty() => "Unknown".to_string(),
+        None => participant_names.join(", "),
+    }
+}
+
+pub fn format_attachment_size(bytes: Option<i64>, unknown: &str) -> String {
+    match bytes {
+        Some(b) if b >= 1_073_741_824 => format!("{:.1} GB", b as f64 / 1_073_741_824.0),
+        Some(b) if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
+        Some(b) if b >= 1_024 => format!("{:.1} KB", b as f64 / 1_024.0),
+        Some(b) => format!("{b} B"),
+        None => unknown.to_string(),
+    }
 }
 
 pub fn display_initial(value: &str) -> String {

@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::db::queries;
+use crate::db::queries::{self, MessagePosition};
 use crate::state::AppState;
 
 use super::format::{
-    display_initial, format_contact_label, format_contact_list, format_contact_value,
+    display_initial, format_attachment_size, format_contact_label, format_contact_value,
     format_conversation_name, format_group_participant_summary,
 };
 
@@ -676,23 +676,15 @@ pub fn build_conversation_shell(
     conn: &rusqlite::Connection,
     conversation_id: i64,
 ) -> ConversationShellData {
-    let info = queries::get_conversation_info(conn, conversation_id);
-    let primary_contact_id =
-        queries::get_primary_contact_id_for_conversation(conn, conversation_id).unwrap_or_default();
-
-    let (contact_name, is_group, participants, has_photo) = match info {
-        Ok(info) => {
-            let name =
-                format_conversation_name(info.display_name.as_deref(), &info.participant_names);
-            let participants = format_contact_list(&info.participant_names);
-            (name, info.is_group, participants, info.has_photo)
-        }
-        Err(_) => ("Unknown".to_string(), false, vec![], false),
+    let info = queries::get_conversation_info(conn, conversation_id).unwrap_or_default();
+    let primary_contact_id = if info.is_group {
+        None
+    } else {
+        info.participants.iter().map(|p| p.contact_id).min()
     };
-
-    let export_participants = queries::get_conversation_participants(conn, conversation_id)
-        .unwrap_or_default()
-        .into_iter()
+    let export_participants: Vec<_> = info
+        .participants
+        .iter()
         .map(|participant| {
             let name = format_contact_value(&participant.name);
             ExportParticipantView {
@@ -703,16 +695,31 @@ pub fn build_conversation_shell(
             }
         })
         .collect();
+    // The header lists blank names first; only exports substitute their handles.
+    let mut names: Vec<_> = info
+        .participants
+        .iter()
+        .zip(&export_participants)
+        .map(|(row, view)| {
+            if row.has_blank_name {
+                ""
+            } else {
+                view.name.as_str()
+            }
+        })
+        .collect();
+    names.sort_by_key(|name| !name.is_empty());
+    let contact_name = format_conversation_name(info.display_name.as_deref(), &names);
 
     ConversationShellData {
         conversation_id,
         contact_initial: display_initial(&contact_name),
         contact_name,
-        is_group,
+        is_group: info.is_group,
         primary_contact_id,
-        participant_count: participants.len(),
-        participant_summary: format_group_participant_summary(&participants),
-        has_photo,
+        participant_count: names.len(),
+        participant_summary: format_group_participant_summary(&names),
+        has_photo: info.has_photo,
         export_participants,
     }
 }
@@ -871,7 +878,7 @@ pub struct MessageGroup {
     pub has_sender_photo: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentView {
     pub id: i64,
@@ -980,22 +987,6 @@ fn attachment_display_name(attachment: &queries::MessageAttachment) -> String {
         .to_string()
 }
 
-fn human_attachment_size(bytes: Option<i64>) -> String {
-    let Some(bytes) = bytes else {
-        return String::new();
-    };
-
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1_048_576 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1_073_741_824 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else {
-        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
-    }
-}
-
 fn reaction_view(reaction: &queries::MessageReaction) -> Option<ReactionView> {
     let (glyph, title, is_textual) = match reaction.reaction_type {
         2000 => ("❤️", "Loved", false),
@@ -1072,49 +1063,31 @@ pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) 
     let conversation_id = canonical_conversation_id(conn, params.conversation_id.unwrap_or(0));
     let is_group = is_group_chat(conn, conversation_id);
 
-    // Determine which mode we're in
-    let (raw_messages, has_more, has_newer, page, focus_id) = if let Some(focus) = params.focus {
-        // Focus mode: load messages around the target
+    let (raw_messages, has_more, has_newer, page) = if let Some(focus) = params.focus {
         let result =
-            queries::get_messages_around(conn, conversation_id, focus, 25).unwrap_or_else(|_| {
-                queries::MessagesAroundResult {
-                    messages: Vec::new(),
-                    has_older: false,
-                    has_newer: false,
-                }
-            });
-        (
-            result.messages,
-            result.has_older,
-            result.has_newer,
-            0u32,
-            Some(focus),
-        )
-    } else if let Some(before_id) = params.before {
-        // Before mode: cursor-based load older
-        let rows =
-            queries::get_messages_before(conn, conversation_id, before_id, MESSAGES_PER_PAGE + 1)
+            queries::get_messages_around(conn, conversation_id, focus, MESSAGES_PER_PAGE / 2)
                 .unwrap_or_default();
-        let has_more = rows.len() > MESSAGES_PER_PAGE as usize;
-        let rows: Vec<_> = rows.into_iter().take(MESSAGES_PER_PAGE as usize).collect();
-        (rows, has_more, false, 0u32, None)
-    } else if let Some(after_id) = params.after {
-        // After mode: cursor-based load newer
-        let rows =
-            queries::get_messages_after(conn, conversation_id, after_id, MESSAGES_PER_PAGE + 1)
-                .unwrap_or_default();
-        let has_newer = rows.len() > MESSAGES_PER_PAGE as usize;
-        let rows: Vec<_> = rows.into_iter().take(MESSAGES_PER_PAGE as usize).collect();
-        (rows, false, has_newer, 0u32, None)
+        (result.messages, result.has_older, result.has_newer, 0)
     } else {
-        // Default page mode
-        let page = params.page.unwrap_or(0);
-        let offset = i64::from(page) * i64::from(MESSAGES_PER_PAGE);
-        let rows = queries::get_messages(conn, conversation_id, offset, MESSAGES_PER_PAGE + 1)
-            .unwrap_or_default();
-        let has_more = rows.len() > MESSAGES_PER_PAGE as usize;
-        let rows: Vec<_> = rows.into_iter().take(MESSAGES_PER_PAGE as usize).collect();
-        (rows, has_more, false, page, None)
+        let (position, page) = if let Some(id) = params.before {
+            (MessagePosition::Before(id), 0)
+        } else if let Some(id) = params.after {
+            (MessagePosition::After(id), 0)
+        } else {
+            let page = params.page.unwrap_or(0);
+            let offset = i64::from(page) * i64::from(MESSAGES_PER_PAGE);
+            (MessagePosition::Offset(offset), page)
+        };
+        let newer = matches!(position, MessagePosition::After(_));
+        let mut rows =
+            queries::get_messages(conn, conversation_id, position, MESSAGES_PER_PAGE + 1)
+                .unwrap_or_default();
+        let has_next = rows.len() > MESSAGES_PER_PAGE as usize;
+        rows.truncate(MESSAGES_PER_PAGE as usize);
+        if !newer {
+            rows.reverse();
+        }
+        (rows, has_next && !newer, has_next && newer, page)
     };
 
     let message_ids: Vec<i64> = raw_messages
@@ -1122,13 +1095,13 @@ pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) 
         .filter(|m| m.has_attachments)
         .map(|m| m.id)
         .collect();
-    let message_guids: Vec<String> = raw_messages.iter().map(|m| m.guid.clone()).collect();
+    let message_guids: Vec<_> = raw_messages.iter().map(|m| m.guid.as_str()).collect();
     let mut att_map = queries::get_message_attachments(conn, &message_ids).unwrap_or_default();
     let mut reaction_map =
         queries::get_reactions_for_messages(conn, conversation_id, &message_guids)
             .unwrap_or_default();
 
-    let mut messages: Vec<MessageView> = raw_messages
+    let messages: Vec<MessageView> = raw_messages
         .into_iter()
         .map(|m| {
             let dt = DateTime::from_timestamp(m.date_unix, 0);
@@ -1138,53 +1111,34 @@ pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) 
             let date_formatted = dt
                 .map(|d| d.format("%b %d, %Y").to_string())
                 .unwrap_or_default();
-            let attachments: Vec<AttachmentView> = att_map
-                .remove(&m.id)
-                .unwrap_or_default()
+            let attachments = att_map.remove(&m.id).unwrap_or_default();
+            let no_text = m.body.as_deref().unwrap_or_default().trim().is_empty();
+            let is_sticker_only =
+                no_text && !attachments.is_empty() && attachments.iter().all(|att| att.is_sticker);
+            let (media_attachments, file_attachments): (Vec<_>, Vec<_>) = attachments
                 .into_iter()
                 .map(|a| {
-                    let mime_category = a.mime_category();
-                    let is_image = mime_category == "image";
-                    let is_video = mime_category == "video";
-                    let is_audio = mime_category == "audio";
-                    let mime_type = a.mime_type.clone();
-                    let display_name = attachment_display_name(&a);
-                    let size = human_attachment_size(a.total_bytes);
-
+                    let category = a.mime_category();
                     AttachmentView {
                         id: a.id,
-                        mime_type,
+                        display_name: attachment_display_name(&a),
+                        mime_type: a.mime_type,
                         transfer_name: a.transfer_name,
                         total_bytes: a.total_bytes,
                         is_sticker: a.is_sticker,
-                        is_image,
-                        is_video,
-                        is_audio,
+                        is_image: category == "image",
+                        is_video: category == "video",
+                        is_audio: category == "audio",
                         file_exists: a.file_exists,
-                        display_name,
-                        size,
+                        size: format_attachment_size(a.total_bytes, ""),
                         preview_url: format!("/attachments/preview/{}", a.id),
                         thumbnail_url: format!("/attachments/thumbnail/{}", a.id),
                         download_url: format!("/attachments/download/{}", a.id),
                     }
                 })
-                .collect();
-            let media_attachments: Vec<AttachmentView> = attachments
-                .iter()
-                .filter(|att| att.is_image && !att.is_sticker)
-                .cloned()
-                .collect();
-            let file_attachments: Vec<AttachmentView> = attachments
-                .iter()
-                .filter(|att| !att.is_image || att.is_sticker)
-                .cloned()
-                .collect();
-            let is_sticker_only = m.body.as_deref().unwrap_or_default().trim().is_empty()
-                && !attachments.is_empty()
-                && attachments.iter().all(|att| att.is_sticker);
-            let is_media_only = m.body.as_deref().unwrap_or_default().trim().is_empty()
-                && !media_attachments.is_empty()
-                && file_attachments.is_empty();
+                .partition(|att| att.is_image && !att.is_sticker);
+            let is_media_only =
+                no_text && !media_attachments.is_empty() && file_attachments.is_empty();
             let reactions = build_reactions(reaction_map.remove(&m.guid).unwrap_or_default());
             let sender_name = m.sender_name.map(|name| format_contact_value(&name));
             MessageView {
@@ -1207,11 +1161,6 @@ pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) 
             }
         })
         .collect();
-
-    // For default page mode and before mode, reverse to chronological (query is DESC)
-    if params.focus.is_none() && params.after.is_none() {
-        messages.reverse();
-    }
 
     let first_message_id = messages.first().map(|m| m.id);
     let last_message_id = messages.last().map(|m| m.id);
@@ -1259,7 +1208,7 @@ pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) 
         has_more,
         is_empty,
         is_group,
-        focus_id,
+        focus_id: params.focus,
         has_newer,
         first_message_id,
         last_message_id,

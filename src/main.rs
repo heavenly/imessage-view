@@ -7,7 +7,6 @@ use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 
 mod db;
-mod error;
 mod findmy;
 mod import;
 mod recovery;
@@ -343,7 +342,7 @@ fn main() {
     match cli.command {
         Commands::Import { full } => {
             if let Err(err) = import::run_import(full) {
-                eprintln!("import failed: {err}");
+                eprintln!("import failed: {err:#}");
                 std::process::exit(1);
             }
         }

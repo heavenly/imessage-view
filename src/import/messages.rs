@@ -1,3 +1,4 @@
+use anyhow::{Context, Error, Result};
 use crabstep::{
     deserializer::{
         constants::END, header::validate_header, number::read_unsigned_int, string::read_string,
@@ -12,16 +13,13 @@ use imessage_database::{
         messages::Message,
         table::{Cacheable, Table},
     },
-    util::{
-        query_context::QueryContext,
-        typedstream::{as_ns_dictionary, as_nsstring, as_signed_integer, as_type_length_pair},
-    },
+    util::typedstream::{as_ns_dictionary, as_nsstring, as_signed_integer, as_type_length_pair},
 };
 use indicatif::{ProgressBar, ProgressStyle};
-use rusqlite::{params_from_iter, Connection, Statement};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Statement};
+use std::collections::{BTreeSet, HashMap};
 
-use crate::error::{Error, Result};
+use crate::import::attachments::resolve_path;
 use crate::import::contacts::{normalize_handle, ContactInfo};
 
 struct MessageRow {
@@ -56,32 +54,30 @@ pub fn import_messages(
     since_rowid: Option<i64>,
 ) -> Result<u64> {
     eprintln!("Importing contacts...");
-    let (handle_ids, handle_id_map) = import_contacts(source_conn, port_db, &contacts_map)?;
+    let handle_id_map =
+        import_contacts(source_conn, port_db, &contacts_map).context("importing contacts")?;
     drop(contacts_map);
-    eprintln!("Imported {} unique contacts", handle_ids.len());
+    eprintln!("Mapped {} contact handles", handle_id_map.len());
 
     eprintln!("Caching chat participants...");
-    let participant_map = ChatToHandle::cache(source_conn).map_err(|_| Error)?;
-    eprintln!("Cached {} chat participants", participant_map.len());
+    let participant_map = ChatToHandle::cache(source_conn).map_err(Error::msg)?;
 
     eprintln!("Importing conversations...");
-    import_conversations(port_db, &participant_map, &handle_id_map, source_conn)?;
+    import_conversations(port_db, &participant_map, &handle_id_map, source_conn)
+        .context("importing conversations")?;
     eprintln!("Importing group photos...");
-    import_group_photos(port_db, source_conn)?;
+    import_group_photos(port_db, source_conn).context("importing group photos")?;
     eprintln!("Importing conversation participants...");
-    import_conversation_participants(port_db, &participant_map, &handle_ids, &handle_id_map)?;
+    import_conversation_participants(port_db, &participant_map, &handle_id_map)
+        .context("importing conversation participants")?;
 
-    let context = QueryContext::default();
-    let total = match since_rowid {
-        Some(hwm) => source_conn
-            .query_row(
-                "SELECT COUNT(*) FROM message WHERE ROWID > ?1",
-                [hwm],
-                |row| row.get(0),
-            )
-            .map_err(|_| Error)?,
-        None => Message::get_count(source_conn, &context).map_err(|_| Error)?,
+    let count_sql = if since_rowid.is_some() {
+        "SELECT COUNT(*) FROM message WHERE ROWID > ?1"
+    } else {
+        "SELECT COUNT(*) FROM message"
     };
+    let total: i64 =
+        source_conn.query_row(count_sql, params_from_iter(since_rowid), |row| row.get(0))?;
     if total == 0 {
         return Ok(0);
     }
@@ -96,26 +92,24 @@ pub fn import_messages(
 
     let mut statement = prepare_message_query(source_conn, since_rowid.is_some())?;
     let body_index = statement.column_count() - 1;
-    let rows = statement
-        .query_map(params_from_iter(since_rowid), |row| {
-            let message = Message::from_row(row)?;
-            let body = row.get_ref(body_index)?.as_blob().ok();
-            Ok(process_message(
-                message,
-                body,
-                source_conn,
-                &handle_id_map,
-                &conversation_id_map,
-            ))
-        })
-        .map_err(|_| Error)?;
+    let rows = statement.query_map(params_from_iter(since_rowid), |row| {
+        let message = Message::from_row(row)?;
+        let body = row.get_ref(body_index)?.as_blob().ok();
+        Ok(process_message(
+            message,
+            body,
+            source_conn,
+            &handle_id_map,
+            &conversation_id_map,
+        ))
+    })?;
 
     let batch_size = if since_rowid.is_some() { 5_000 } else { 50_000 };
     let mut batch = Vec::with_capacity(batch_size.min(total as usize));
     let mut count = 0;
     for result in rows {
         progress.inc(1);
-        if let Some(row) = result.map_err(|_| Error)? {
+        if let Some(row) = result? {
             batch.push(row);
             count += 1;
         }
@@ -135,13 +129,15 @@ pub fn import_messages(
 }
 
 fn prepare_message_query(source_conn: &Connection, is_incremental: bool) -> Result<Statement<'_>> {
-    let statement = Message::get(source_conn).map_err(|_| Error)?;
-    let sql = statement.expanded_sql().ok_or(Error)?;
+    let statement = Message::get(source_conn).map_err(Error::msg)?;
+    let sql = statement
+        .expanded_sql()
+        .context("could not expand the message query")?;
     let projection = sql
         .trim()
         .trim_end_matches(';')
         .strip_prefix("SELECT")
-        .ok_or(Error)?;
+        .context("expected a SELECT query for messages")?;
 
     // Keep the decoder's column order, but let SQLite discard the unused reply-count subquery.
     let columns = statement
@@ -160,10 +156,12 @@ fn prepare_message_query(source_conn: &Connection, is_incremental: bool) -> Resu
     };
 
     // Older schemas lack some of these fields. Payloads need the library's URL preview detection.
-    let column = |name: &str| match source_conn.column_exists(None, "message", name) {
-        Ok(true) => Ok(format!("m.{name}")),
-        Ok(false) => Ok("NULL".to_string()),
-        Err(_) => Err(Error),
+    let column = |name: &str| -> rusqlite::Result<String> {
+        Ok(if source_conn.column_exists(None, "message", name)? {
+            format!("m.{name}")
+        } else {
+            "NULL".to_string()
+        })
     };
     let query = format!(
         "SELECT {columns}, import_body FROM (
@@ -174,10 +172,9 @@ fn prepare_message_query(source_conn: &Connection, is_incremental: bool) -> Resu
         retracted = column("date_retracted")?,
         body = column("attributedBody")?,
     );
-    source_conn.prepare(&query).map_err(|err| {
-        eprintln!("Failed to prepare message query: {err}");
-        Error
-    })
+    source_conn
+        .prepare(&query)
+        .context("preparing message query")
 }
 
 fn process_message(
@@ -299,51 +296,11 @@ fn single_part_text(root: &[u8]) -> Option<&str> {
 }
 
 fn build_conversation_id_map(port_db: &Connection) -> Result<HashMap<i64, i64>> {
-    let mut conversation_id_map = HashMap::new();
-
-    let mut conversation_stmt = port_db
-        .prepare("SELECT id FROM conversations")
-        .map_err(|err| {
-            eprintln!("Failed to read conversations: {err}");
-            Error
-        })?;
-    let conversation_rows = conversation_stmt
-        .query_map([], |row| row.get::<_, i64>(0))
-        .map_err(|err| {
-            eprintln!("Failed to stream conversations: {err}");
-            Error
-        })?;
-    for row in conversation_rows {
-        let conversation_id = row.map_err(|err| {
-            eprintln!("Failed to decode conversation row: {err}");
-            Error
-        })?;
-        conversation_id_map.insert(conversation_id, conversation_id);
-    }
-
-    let mut alias_stmt = port_db
-        .prepare(
-            "SELECT source_conversation_id, canonical_conversation_id FROM conversation_aliases",
-        )
-        .map_err(|err| {
-            eprintln!("Failed to read conversation aliases: {err}");
-            Error
-        })?;
-    let alias_rows = alias_stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-        .map_err(|err| {
-            eprintln!("Failed to stream conversation aliases: {err}");
-            Error
-        })?;
-    for row in alias_rows {
-        let (source_conversation_id, canonical_conversation_id) = row.map_err(|err| {
-            eprintln!("Failed to decode conversation alias row: {err}");
-            Error
-        })?;
-        conversation_id_map.insert(source_conversation_id, canonical_conversation_id);
-    }
-
-    Ok(conversation_id_map)
+    let mut stmt = port_db.prepare(
+        "SELECT source_conversation_id, canonical_conversation_id FROM conversation_aliases",
+    )?;
+    let aliases = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(aliases.collect::<rusqlite::Result<_>>()?)
 }
 
 fn resolve_conversation_id(
@@ -359,9 +316,7 @@ fn resolve_conversation_id(
 fn normalize_associated_guid(guid: Option<&str>) -> Option<String> {
     let guid = guid?;
     if let Some(stripped) = guid.strip_prefix("p:") {
-        let mut parts = stripped.split('/');
-        let _idx = parts.next()?;
-        return parts.next()?.get(0..36).map(ToString::to_string);
+        return stripped.split('/').nth(1)?.get(..36).map(str::to_owned);
     }
     if let Some(stripped) = guid.strip_prefix("bp:") {
         return stripped.get(0..36).map(ToString::to_string);
@@ -373,25 +328,23 @@ fn import_contacts(
     source_conn: &Connection,
     port_db: &mut Connection,
     contacts_map: &HashMap<String, ContactInfo>,
-) -> Result<(HashSet<i64>, HashMap<i64, i64>)> {
-    let mut ids: HashSet<i64> = HashSet::new();
+) -> Result<HashMap<i64, i64>> {
     let mut handle_id_map: HashMap<i64, i64> = HashMap::new();
-    let tx = port_db.transaction().map_err(|_| Error)?;
+    let tx = port_db.transaction()?;
     {
-        let mut stmt = tx
-            .prepare_cached(
-                "INSERT INTO contacts (id, handle, display_name, service, person_centric_id, photo)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(handle) DO UPDATE SET
-                     display_name = excluded.display_name,
-                     service = excluded.service,
-                     person_centric_id = excluded.person_centric_id,
-                     photo = COALESCE(excluded.photo, contacts.photo)
-                 RETURNING id",
-            )
-            .map_err(|_| Error)?;
-        Handle::stream(source_conn, |result| {
-            let handle = result.map_err(|_| Error)?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO contacts (id, handle, display_name, service, person_centric_id, photo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(handle) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 service = excluded.service,
+                 person_centric_id = excluded.person_centric_id,
+                 photo = COALESCE(excluded.photo, contacts.photo)
+             RETURNING id",
+        )?;
+        let mut handles = Handle::get(source_conn).map_err(Error::msg)?;
+        for result in handles.query_map([], Handle::from_row)? {
+            let handle = result?;
             let source_handle_id = handle.rowid as i64;
 
             let contact_info = lookup_contact_info(&handle.id, contacts_map);
@@ -410,17 +363,13 @@ fn import_contacts(
                     ),
                     |row| row.get(0),
                 )
-                .map_err(|_| Error)?;
-            ids.insert(destination_contact_id);
+                .with_context(|| format!("writing contact handle {source_handle_id}"))?;
             handle_id_map.insert(source_handle_id, destination_contact_id);
-
-            Ok::<(), Error>(())
-        })
-        .map_err(|_| Error)?;
+        }
     }
 
-    tx.commit().map_err(|_| Error)?;
-    Ok((ids, handle_id_map))
+    tx.commit()?;
+    Ok(handle_id_map)
 }
 
 fn import_conversations(
@@ -429,7 +378,7 @@ fn import_conversations(
     handle_id_map: &HashMap<i64, i64>,
     source_conn: &Connection,
 ) -> Result<()> {
-    let tx = port_db.transaction().map_err(|_| Error)?;
+    let tx = port_db.transaction()?;
     {
         let mut stmt = tx
             .prepare_cached(
@@ -440,23 +389,18 @@ fn import_conversations(
                      display_name = excluded.display_name,
                      service = excluded.service,
                      participant_count = excluded.participant_count",
-            )
-            .map_err(|_| Error)?;
+            )?;
 
-        Chat::stream(source_conn, |result| {
-            let chat = result.map_err(|_| Error)?;
+        let mut chats = Chat::get(source_conn).map_err(Error::msg)?;
+        for result in chats.query_map([], Chat::from_row)? {
+            let chat = result?;
             let chat_id = chat.rowid as i64;
-            let participants = participant_map.get(&chat.rowid);
-            let participant_count = participants
-                .map(|set| {
-                    set.iter()
-                        .filter_map(|id| {
-                            let handle_id = *id as i64;
-                            handle_id_map.get(&handle_id).map(|_| ())
-                        })
-                        .count() as i64
-                })
-                .unwrap_or(0);
+            let participant_count = participant_map
+                .get(&chat.rowid)
+                .into_iter()
+                .flatten()
+                .filter(|&&id| handle_id_map.contains_key(&i64::from(id)))
+                .count() as i64;
             let is_group = participant_count > 1;
 
             stmt.execute((
@@ -468,93 +412,62 @@ fn import_conversations(
                 chat.service_name.as_deref(),
                 participant_count,
             ))
-            .map_err(|_| Error)?;
-            Ok::<(), Error>(())
-        })
-        .map_err(|_| Error)?;
+            .with_context(|| format!("writing conversation {chat_id}"))?;
+        }
     }
 
-    tx.commit().map_err(|_| Error)?;
+    tx.commit()?;
     Ok(())
 }
 
 fn import_conversation_participants(
     port_db: &mut Connection,
     participant_map: &HashMap<i32, BTreeSet<i32>>,
-    _handle_ids: &HashSet<i64>,
     handle_id_map: &HashMap<i64, i64>,
 ) -> Result<()> {
-    let tx = port_db.transaction().map_err(|_| Error)?;
+    let tx = port_db.transaction()?;
     {
-        let mut stmt = tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO conversation_participants (conversation_id, contact_id)
-                 VALUES (?1, ?2)",
-            )
-            .map_err(|_| Error)?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO conversation_participants (conversation_id, contact_id)
+             VALUES (?1, ?2)",
+        )?;
 
-        let mut _count = 0;
         for (chat_id, handles) in participant_map {
-            let conversation_id = *chat_id as i64;
             for handle_id in handles {
-                let source_handle_id = *handle_id as i64;
-                let contact_id = match handle_id_map.get(&source_handle_id) {
-                    Some(&canonical_id) => canonical_id,
-                    None => {
-                        continue;
-                    }
-                };
-                stmt.execute((conversation_id, contact_id))
-                    .map_err(|_| Error)?;
-                _count += 1;
+                if let Some(contact_id) = handle_id_map.get(&i64::from(*handle_id)) {
+                    stmt.execute((chat_id, contact_id))?;
+                }
             }
         }
     }
 
-    tx.commit().map_err(|_| Error)?;
+    tx.commit()?;
     Ok(())
 }
 
 fn import_group_photos(port_db: &mut Connection, source_conn: &Connection) -> Result<()> {
-    let mut stmt = source_conn
-        .prepare("SELECT ROWID, properties FROM chat WHERE properties IS NOT NULL")
-        .map_err(|_| Error)?;
+    if !source_conn.column_exists(None, "chat", "properties")? {
+        return Ok(());
+    }
 
-    let rows = stmt
-        .query_map([], |row| {
-            let rowid: i64 = row.get(0)?;
-            let props: Option<Vec<u8>> = row.get(1)?;
-            Ok((rowid, props))
-        })
-        .map_err(|_| Error)?;
-
-    let mut update_stmt = port_db
-        .prepare_cached("UPDATE conversations SET group_photo_path = ?1 WHERE id = ?2")
-        .map_err(|_| Error)?;
-
+    let mut stmt = source_conn.prepare(
+        "SELECT ROWID, properties FROM chat
+         WHERE typeof(properties) = 'blob' AND length(properties) > 0",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut update_stmt =
+        port_db.prepare_cached("UPDATE conversations SET group_photo_path = ?1 WHERE id = ?2")?;
     let home = std::env::var("HOME").unwrap_or_default();
 
-    for row in rows.flatten() {
-        let (chat_rowid, props_blob) = row;
-        let props_blob = match props_blob {
-            Some(b) if !b.is_empty() => b,
-            _ => continue,
+    while let Some(row) = rows.next()? {
+        let chat_rowid: i64 = row.get(0)?;
+        let props = row.get_ref(1)?.as_blob()?;
+        let Some(guid) = extract_group_photo_guid(props) else {
+            continue;
         };
-
-        let group_photo_guid = match extract_group_photo_guid(&props_blob) {
-            Some(guid) => guid,
-            None => continue,
-        };
-
-        let attachment_path = match resolve_group_photo_path(source_conn, &group_photo_guid, &home)
-        {
-            Some(p) => p,
-            None => continue,
-        };
-
-        update_stmt
-            .execute(rusqlite::params![attachment_path, chat_rowid])
-            .map_err(|_| Error)?;
+        if let Some(path) = resolve_group_photo_path(source_conn, &guid, &home)? {
+            update_stmt.execute((path, chat_rowid))?;
+        }
     }
 
     Ok(())
@@ -564,41 +477,34 @@ fn extract_group_photo_guid(props_blob: &[u8]) -> Option<String> {
     let value: plist::Value = plist::from_bytes(props_blob).ok()?;
     let dict = value.as_dictionary()?;
     let guid = dict.get("groupPhotoGuid")?.as_string()?;
-    Some(guid.to_string())
+    (!guid.is_empty()).then(|| guid.to_string())
 }
 
-fn resolve_group_photo_path(source_conn: &Connection, guid: &str, home: &str) -> Option<String> {
+fn resolve_group_photo_path(
+    source_conn: &Connection,
+    guid: &str,
+    home: &str,
+) -> Result<Option<String>> {
     let prefixed_guid = if guid.starts_with("at_") {
         guid.to_string()
     } else {
         format!("at_0_{guid}")
     };
 
-    let mut stmt = source_conn
-        .prepare("SELECT filename FROM attachment WHERE guid = ?1")
-        .ok()?;
-
-    let filename: Option<String> = stmt.query_row([&prefixed_guid], |row| row.get(0)).ok()?;
-
-    let filename = filename?;
-    let resolved = if filename.starts_with('~') {
-        filename.replacen('~', home, 1)
-    } else {
-        filename
-    };
-
-    if std::path::Path::new(&resolved).exists() {
-        Some(resolved)
-    } else {
-        None
-    }
+    let mut stmt = source_conn.prepare_cached("SELECT filename FROM attachment WHERE guid = ?1")?;
+    let path = stmt
+        .query_row([prefixed_guid], |row| {
+            let (path, exists) = resolve_path(row.get_ref(0)?.as_str().ok(), home);
+            Ok(path.filter(|_| exists))
+        })
+        .optional()?;
+    Ok(path.flatten())
 }
 
 fn insert_message_batch(port_db: &mut Connection, batch: &[MessageRow]) -> Result<()> {
-    let tx = port_db.transaction().map_err(|err| {
-        eprintln!("Failed to start message insert transaction: {err}");
-        Error
-    })?;
+    let tx = port_db
+        .transaction()
+        .context("start message insert transaction")?;
     {
         let mut stmt = tx
             .prepare_cached(
@@ -606,10 +512,7 @@ fn insert_message_batch(port_db: &mut Connection, batch: &[MessageRow]) -> Resul
                     (apple_message_id, guid, conversation_id, sender_id, is_from_me, body, date_unix, service, is_reaction, reaction_type, associated_message_guid, reaction_emoji, thread_originator_guid, is_edited, has_attachments, balloon_bundle_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )
-            .map_err(|err| {
-                eprintln!("Failed to prepare message batch insert: {err}");
-                Error
-            })?;
+            .context("prepare message batch insert")?;
 
         for row in batch {
             stmt.execute((
@@ -630,20 +533,16 @@ fn insert_message_batch(port_db: &mut Connection, batch: &[MessageRow]) -> Resul
                 row.has_attachments,
                 row.balloon_bundle_id.as_deref(),
             ))
-            .map_err(|err| {
-                eprintln!(
-                    "Failed to insert message row {} (guid {}, conversation {}): {err}",
+            .with_context(|| {
+                format!(
+                    "inserting message {} (guid {}, conversation {})",
                     row.apple_message_id, row.guid, row.conversation_id,
-                );
-                Error
+                )
             })?;
         }
     }
 
-    tx.commit().map_err(|err| {
-        eprintln!("Failed to commit message batch insert: {err}");
-        Error
-    })?;
+    tx.commit().context("commit message batch insert")?;
     Ok(())
 }
 
@@ -657,16 +556,12 @@ fn lookup_contact_info<'a>(
 }
 
 #[cfg(test)]
-fn get_contact_id_by_handle(conn: &Connection, handle: &str) -> Result<i64> {
+fn get_contact_id_by_handle(conn: &Connection, handle: &str) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT id FROM contacts WHERE handle = ?1",
         [handle],
         |row| row.get(0),
     )
-    .map_err(|err| {
-        eprintln!("Failed to look up contact by handle {handle}: {err}");
-        Error
-    })
 }
 
 #[cfg(test)]

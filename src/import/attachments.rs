@@ -1,9 +1,7 @@
-use std::path::Path;
-
+use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
-use rusqlite::Connection;
-
-use crate::error::{Error, Result};
+use rusqlite::{params_from_iter, Connection};
+use std::path::Path;
 
 struct AttachmentRow {
     apple_attachment_id: i64,
@@ -35,27 +33,17 @@ pub fn import_attachments(
 ) -> Result<u64> {
     let home = std::env::var("HOME").unwrap_or_default();
 
-    let base_query = "SELECT a.rowid, a.guid, a.filename, a.mime_type, a.uti, a.transfer_name, a.total_bytes,
-                             COALESCE(a.ck_sync_state, 0), a.ck_record_id, a.is_sticker, a.hide_attachment,
-                             maj.message_id
-                      FROM message_attachment_join maj
-                      JOIN attachment a ON maj.attachment_id = a.rowid";
-
-    let base_count = "SELECT COUNT(*) FROM message_attachment_join maj
-                      JOIN attachment a ON maj.attachment_id = a.rowid";
-
-    let (query, count_query) = match since_message_rowid {
-        Some(hwm) => (
-            format!("{base_query} WHERE maj.message_id > {hwm}"),
-            format!("{base_count} WHERE maj.message_id > {hwm}"),
-        ),
-        None => (base_query.to_string(), base_count.to_string()),
-    };
-
-    let total: i64 = source_conn
-        .query_row(&count_query, [], |row| row.get(0))
-        .map_err(|_| Error)?;
-
+    let mut source = String::from(
+        "FROM message_attachment_join maj JOIN attachment a ON maj.attachment_id = a.rowid",
+    );
+    if since_message_rowid.is_some() {
+        source.push_str(" WHERE maj.message_id > ?1");
+    }
+    let total: i64 = source_conn.query_row(
+        &format!("SELECT COUNT(*) {source}"),
+        params_from_iter(since_message_rowid),
+        |row| row.get(0),
+    )?;
     if total == 0 {
         return Ok(0);
     }
@@ -66,66 +54,40 @@ pub fn import_attachments(
             .unwrap_or_else(|_| ProgressStyle::default_bar()),
     );
 
-    let mut stmt = source_conn.prepare(&query).map_err(|_| Error)?;
-
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, bool>(9)?,
-                row.get::<_, bool>(10)?,
-                row.get::<_, i64>(11)?,
-            ))
-        })
-        .map_err(|_| Error)?;
-
-    let mut batch: Vec<AttachmentRow> = Vec::with_capacity(5000);
-    let mut count: u64 = 0;
-
-    for row_result in rows {
-        progress.inc(1);
-        let (
-            apple_id,
-            guid,
-            filename,
-            mime_type,
-            uti,
-            transfer_name,
-            total_bytes,
-            ck_sync_state,
-            ck_record_id,
-            is_sticker,
-            hide_attachment,
-            source_msg_id,
-        ) = row_result.map_err(|_| Error)?;
-
+    let mut stmt = source_conn.prepare(&format!(
+        "SELECT a.rowid, a.guid, a.filename, a.mime_type, a.uti, a.transfer_name, a.total_bytes,
+                COALESCE(a.ck_sync_state, 0), a.ck_record_id, a.is_sticker, a.hide_attachment,
+                maj.message_id
+         {source}"
+    ))?;
+    let rows = stmt.query_map(params_from_iter(since_message_rowid), |row| {
+        let filename: Option<String> = row.get(2)?;
         let (resolved_path, file_exists) = resolve_path(filename.as_deref(), &home);
-
-        batch.push(AttachmentRow {
-            apple_attachment_id: apple_id,
-            apple_message_id: source_msg_id,
-            guid,
+        Ok(AttachmentRow {
+            apple_attachment_id: row.get(0)?,
+            apple_message_id: row.get(11)?,
+            guid: row.get(1)?,
             filename,
             resolved_path,
-            mime_type,
-            uti,
-            transfer_name,
-            total_bytes,
+            mime_type: row.get(3)?,
+            uti: row.get(4)?,
+            transfer_name: row.get(5)?,
+            total_bytes: row.get(6)?,
             file_exists,
-            ck_sync_state,
-            ck_record_id,
-            is_sticker,
-            hide_attachment,
-        });
-        if batch.len() >= 5000 {
+            ck_sync_state: row.get(7)?,
+            ck_record_id: row.get(8)?,
+            is_sticker: row.get(9)?,
+            hide_attachment: row.get(10)?,
+        })
+    })?;
+
+    const BATCH_SIZE: usize = 5_000;
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut count = 0;
+    for row in rows {
+        progress.inc(1);
+        batch.push(row?);
+        if batch.len() == BATCH_SIZE {
             count += insert_attachment_batch(port_db, &batch)?;
             batch.clear();
         }
@@ -156,7 +118,7 @@ pub fn resolve_path(filename: Option<&str>, home: &str) -> (Option<String>, bool
 }
 
 fn insert_attachment_batch(port_db: &mut Connection, batch: &[AttachmentRow]) -> Result<u64> {
-    let tx = port_db.transaction().map_err(|_| Error)?;
+    let tx = port_db.transaction()?;
     let mut count = 0;
     {
         let mut stmt = tx
@@ -178,31 +140,28 @@ fn insert_attachment_batch(port_db: &mut Connection, batch: &[AttachmentRow]) ->
                      ck_record_id = excluded.ck_record_id,
                      is_sticker = excluded.is_sticker,
                      hide_attachment = excluded.hide_attachment",
-            )
-            .map_err(|_| Error)?;
+            )?;
 
         for row in batch {
-            count += stmt
-                .execute((
-                    row.apple_message_id,
-                    row.apple_attachment_id,
-                    row.guid.as_deref(),
-                    row.filename.as_deref(),
-                    row.resolved_path.as_deref(),
-                    row.mime_type.as_deref(),
-                    row.uti.as_deref(),
-                    row.transfer_name.as_deref(),
-                    row.total_bytes,
-                    row.file_exists,
-                    row.ck_sync_state,
-                    row.ck_record_id.as_deref(),
-                    row.is_sticker,
-                    row.hide_attachment,
-                ))
-                .map_err(|_| Error)? as u64;
+            count += stmt.execute((
+                row.apple_message_id,
+                row.apple_attachment_id,
+                row.guid.as_deref(),
+                row.filename.as_deref(),
+                row.resolved_path.as_deref(),
+                row.mime_type.as_deref(),
+                row.uti.as_deref(),
+                row.transfer_name.as_deref(),
+                row.total_bytes,
+                row.file_exists,
+                row.ck_sync_state,
+                row.ck_record_id.as_deref(),
+                row.is_sticker,
+                row.hide_attachment,
+            ))? as u64;
         }
     }
 
-    tx.commit().map_err(|_| Error)?;
+    tx.commit()?;
     Ok(count)
 }

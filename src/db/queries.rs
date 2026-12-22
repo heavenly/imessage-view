@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use rusqlite::{Connection, OptionalExtension, ToSql};
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Params, ToSql};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -43,7 +43,6 @@ impl MessageAttachment {
 
 #[derive(Debug, Serialize)]
 pub struct MessageReaction {
-    pub target_guid: String,
     pub is_from_me: bool,
     pub sender_name: Option<String>,
     pub reaction_type: i64,
@@ -78,100 +77,59 @@ fn map_message_row(row: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default)]
 pub struct ConversationInfo {
-    pub id: i64,
     pub display_name: Option<String>,
     pub is_group: bool,
-    pub participant_names: Vec<String>,
+    pub participants: Vec<ConversationParticipantRow>,
     pub has_photo: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug)]
 pub struct ConversationParticipantRow {
     pub contact_id: i64,
     pub name: String,
     pub has_photo: bool,
-}
-
-pub fn get_conversation_participants(
-    conn: &Connection,
-    conversation_id: i64,
-) -> anyhow::Result<Vec<ConversationParticipantRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT ct.id,
-                COALESCE(NULLIF(ct.display_name, ''), ct.handle) AS name,
-                (ct.photo IS NOT NULL) AS has_photo
-         FROM conversation_participants cp
-         JOIN contacts ct ON ct.id = cp.contact_id
-         WHERE cp.conversation_id = ?1
-         ORDER BY name",
-    )?;
-
-    let rows = stmt
-        .query_map([conversation_id], |row| {
-            Ok(ConversationParticipantRow {
-                contact_id: row.get(0)?,
-                name: row.get(1)?,
-                has_photo: row.get::<_, bool>(2).unwrap_or(false),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+    pub has_blank_name: bool,
 }
 
 pub fn get_conversation_info(
     conn: &Connection,
     conversation_id: i64,
 ) -> anyhow::Result<ConversationInfo> {
-    let row = conn.query_row(
-        "SELECT id, display_name, is_group, group_photo_path FROM conversations WHERE id = ?1",
+    let (display_name, is_group, has_group_photo) = conn.query_row(
+        "SELECT display_name, is_group, group_photo_path IS NOT NULL
+         FROM conversations WHERE id = ?1",
         [conversation_id],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        },
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(ct.display_name, ct.handle) AS name
+        "SELECT ct.id, COALESCE(NULLIF(ct.display_name, ''), ct.handle) AS name,
+                ct.photo IS NOT NULL, ct.display_name IS ''
          FROM conversation_participants cp
          JOIN contacts ct ON ct.id = cp.contact_id
          WHERE cp.conversation_id = ?1
          ORDER BY name",
     )?;
-    let names: Vec<String> = stmt
-        .query_map([conversation_id], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let has_photo = if row.2 {
-        row.3.is_some()
+    let participants = stmt
+        .query_map([conversation_id], |row| {
+            Ok(ConversationParticipantRow {
+                contact_id: row.get(0)?,
+                name: row.get(1)?,
+                has_photo: row.get(2)?,
+                has_blank_name: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_photo = if is_group {
+        has_group_photo
     } else {
-        let photo_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM conversation_participants cp
-                    JOIN contacts ct ON ct.id = cp.contact_id
-                    WHERE cp.conversation_id = ?1 AND ct.photo IS NOT NULL
-                    LIMIT 1
-                )",
-                [conversation_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        photo_exists
+        participants.iter().any(|p| p.has_photo)
     };
-
     Ok(ConversationInfo {
-        id: row.0,
-        display_name: row.1,
-        is_group: row.2,
-        participant_names: names,
+        display_name,
+        is_group,
+        participants,
         has_photo,
     })
 }
@@ -190,55 +148,18 @@ pub fn get_conversation_first_message_unix(
     )?)
 }
 
-pub fn get_primary_contact_id_for_conversation(
-    conn: &Connection,
-    conversation_id: i64,
-) -> anyhow::Result<Option<i64>> {
-    let contact_id = conn
-        .query_row(
-            "SELECT cp.contact_id
-             FROM conversation_participants cp
-             JOIN conversations c ON c.id = cp.conversation_id
-             WHERE cp.conversation_id = ?1
-               AND c.is_group = 0
-             ORDER BY cp.contact_id
-             LIMIT 1",
-            [conversation_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    Ok(contact_id)
-}
-
 pub fn resolve_canonical_conversation_id(
     conn: &Connection,
     conversation_id: i64,
 ) -> anyhow::Result<Option<i64>> {
-    let canonical_id = conn
+    Ok(conn
         .query_row(
             "SELECT canonical_conversation_id
-             FROM conversation_aliases
-             WHERE source_conversation_id = ?1",
+             FROM conversation_aliases WHERE source_conversation_id = ?1",
             [conversation_id],
             |row| row.get(0),
         )
-        .optional()?
-        .flatten();
-
-    if canonical_id.is_some() {
-        return Ok(canonical_id);
-    }
-
-    let existing_id = conn
-        .query_row(
-            "SELECT id FROM conversations WHERE id = ?1",
-            [conversation_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    Ok(existing_id)
+        .optional()?)
 }
 
 #[derive(Debug)]
@@ -455,41 +376,63 @@ pub fn finalize_conversations(conn: &Connection, incremental: bool) -> anyhow::R
     Ok(())
 }
 
+const MESSAGE_SELECT: &str = "SELECT m.id, m.guid, m.body, m.is_from_me, m.date_unix, m.service,
+            COALESCE(ct.display_name, ct.handle) AS sender_name,
+            m.has_attachments, ct.id AS sender_id, ct.photo IS NOT NULL AS has_sender_photo
+     FROM messages m
+     LEFT JOIN contacts ct ON ct.id = m.sender_id
+     WHERE m.conversation_id = ?1 AND m.is_reaction = FALSE";
+const OLDER_MESSAGES: &str =
+    "AND (m.date_unix, m.id) < (?2, ?3) ORDER BY m.date_unix DESC, m.id DESC LIMIT ?4";
+const NEWER_MESSAGES: &str =
+    "AND (m.date_unix, m.id) > (?2, ?3) ORDER BY m.date_unix ASC, m.id ASC LIMIT ?4";
+
+fn query_messages(
+    conn: &Connection,
+    suffix: &str,
+    params: impl Params,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    let mut stmt = conn.prepare_cached(&format!("{MESSAGE_SELECT} {suffix}"))?;
+    let rows = stmt.query_map(params, map_message_row)?;
+    rows.collect()
+}
+
+pub enum MessagePosition {
+    Offset(i64),
+    Before(i64),
+    After(i64),
+}
+
 pub fn get_messages(
     conn: &Connection,
     conversation_id: i64,
-    offset: i64,
+    position: MessagePosition,
     limit: u32,
 ) -> anyhow::Result<Vec<MessageRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT m.id,
-                m.guid,
-                m.body,
-                m.is_from_me,
-                m.date_unix,
-                m.service,
-                COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.has_attachments,
-                ct.id AS sender_id,
-                (ct.photo IS NOT NULL) AS has_sender_photo
-         FROM messages m
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.conversation_id = ?1
-           AND m.is_reaction = FALSE
-         ORDER BY m.date_unix DESC, m.id DESC
-         LIMIT ?2 OFFSET ?3",
+    let (anchor_id, suffix) = match position {
+        MessagePosition::Before(id) => (id, OLDER_MESSAGES),
+        MessagePosition::After(id) => (id, NEWER_MESSAGES),
+        MessagePosition::Offset(offset) => {
+            return Ok(query_messages(
+                conn,
+                "ORDER BY m.date_unix DESC, m.id DESC LIMIT ?2 OFFSET ?3",
+                (conversation_id, limit, offset),
+            )?);
+        }
+    };
+    let anchor_date: i64 = conn.query_row(
+        "SELECT date_unix FROM messages WHERE id = ?1 AND conversation_id = ?2",
+        (anchor_id, conversation_id),
+        |row| row.get(0),
     )?;
-
-    let rows = stmt
-        .query_map(
-            rusqlite::params![conversation_id, limit, offset],
-            map_message_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+    Ok(query_messages(
+        conn,
+        suffix,
+        (conversation_id, anchor_date, anchor_id, limit),
+    )?)
 }
 
+#[derive(Default)]
 pub struct MessagesAroundResult {
     pub messages: Vec<MessageRow>,
     pub has_older: bool,
@@ -502,169 +445,27 @@ pub fn get_messages_around(
     target_message_id: i64,
     context: u32,
 ) -> anyhow::Result<MessagesAroundResult> {
-    // Step 1: Get the target message's date_unix
-    let (target_date, target_id): (i64, i64) = conn.query_row(
-        "SELECT date_unix, id FROM messages WHERE id = ?1 AND conversation_id = ?2",
-        rusqlite::params![target_message_id, conversation_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-
-    // Step 2: Get `context + 1` messages BEFORE the target (older), ordered DESC
-    let before_limit = context + 1;
-    let mut stmt_before = conn.prepare(
-        "SELECT m.id, m.guid, m.body, m.is_from_me, m.date_unix, m.service,
-                COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.has_attachments,
-                ct.id AS sender_id,
-                (ct.photo IS NOT NULL) AS has_sender_photo
-         FROM messages m
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.conversation_id = ?1
-           AND m.is_reaction = FALSE
-           AND (m.date_unix < ?2 OR (m.date_unix = ?2 AND m.id < ?3))
-         ORDER BY m.date_unix DESC, m.id DESC
-         LIMIT ?4",
-    )?;
-    let before_rows: Vec<MessageRow> = stmt_before
-        .query_map(
-            rusqlite::params![conversation_id, target_date, target_id, before_limit],
-            map_message_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let has_older = before_rows.len() > context as usize;
-    let before_rows: Vec<MessageRow> = before_rows.into_iter().take(context as usize).collect();
-
-    // Step 3: Get `context + 1` messages AFTER the target (newer), ordered ASC
-    let after_limit = context + 1;
-    let mut stmt_after = conn.prepare(
-        "SELECT m.id, m.guid, m.body, m.is_from_me, m.date_unix, m.service,
-                COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.has_attachments,
-                ct.id AS sender_id,
-                (ct.photo IS NOT NULL) AS has_sender_photo
-         FROM messages m
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.conversation_id = ?1
-           AND m.is_reaction = FALSE
-           AND (m.date_unix > ?2 OR (m.date_unix = ?2 AND m.id > ?3))
-         ORDER BY m.date_unix ASC, m.id ASC
-         LIMIT ?4",
-    )?;
-    let after_rows: Vec<MessageRow> = stmt_after
-        .query_map(
-            rusqlite::params![conversation_id, target_date, target_id, after_limit],
-            map_message_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let has_newer = after_rows.len() > context as usize;
-    let after_rows: Vec<MessageRow> = after_rows.into_iter().take(context as usize).collect();
-
-    // Step 4: Get the target message itself
-    let target_msg: MessageRow = conn.query_row(
-        "SELECT m.id, m.guid, m.body, m.is_from_me, m.date_unix, m.service,
-                COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.has_attachments,
-                ct.id AS sender_id,
-                (ct.photo IS NOT NULL) AS has_sender_photo
-         FROM messages m
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.id = ?1
-           AND m.is_reaction = FALSE",
-        [target_message_id],
+    let target = conn.query_row(
+        &format!("{MESSAGE_SELECT} AND m.id = ?2"),
+        (conversation_id, target_message_id),
         map_message_row,
     )?;
-
-    // Step 5: Combine: before (reversed to chronological) + target + after
-    let mut messages = Vec::with_capacity(before_rows.len() + 1 + after_rows.len());
-    for m in before_rows.into_iter().rev() {
-        messages.push(m);
-    }
-    messages.push(target_msg);
-    for m in after_rows {
-        messages.push(m);
-    }
+    let params = (conversation_id, target.date_unix, target.id, context + 1);
+    let mut messages = query_messages(conn, OLDER_MESSAGES, params)?;
+    let newer = query_messages(conn, NEWER_MESSAGES, params)?;
+    let context = context as usize;
+    let has_older = messages.len() > context;
+    let has_newer = newer.len() > context;
+    messages.truncate(context);
+    messages.reverse();
+    messages.push(target);
+    messages.extend(newer.into_iter().take(context));
 
     Ok(MessagesAroundResult {
         messages,
         has_older,
         has_newer,
     })
-}
-
-pub fn get_messages_before(
-    conn: &Connection,
-    conversation_id: i64,
-    before_id: i64,
-    limit: u32,
-) -> anyhow::Result<Vec<MessageRow>> {
-    let (anchor_date, anchor_id): (i64, i64) = conn.query_row(
-        "SELECT date_unix, id FROM messages WHERE id = ?1 AND conversation_id = ?2",
-        rusqlite::params![before_id, conversation_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.guid, m.body, m.is_from_me, m.date_unix, m.service,
-                COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.has_attachments,
-                ct.id AS sender_id,
-                (ct.photo IS NOT NULL) AS has_sender_photo
-         FROM messages m
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.conversation_id = ?1
-           AND m.is_reaction = FALSE
-           AND (m.date_unix < ?2 OR (m.date_unix = ?2 AND m.id < ?3))
-         ORDER BY m.date_unix DESC, m.id DESC
-         LIMIT ?4",
-    )?;
-
-    let rows: Vec<MessageRow> = stmt
-        .query_map(
-            rusqlite::params![conversation_id, anchor_date, anchor_id, limit],
-            map_message_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
-}
-
-pub fn get_messages_after(
-    conn: &Connection,
-    conversation_id: i64,
-    after_id: i64,
-    limit: u32,
-) -> anyhow::Result<Vec<MessageRow>> {
-    let (anchor_date, anchor_id): (i64, i64) = conn.query_row(
-        "SELECT date_unix, id FROM messages WHERE id = ?1 AND conversation_id = ?2",
-        rusqlite::params![after_id, conversation_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.guid, m.body, m.is_from_me, m.date_unix, m.service,
-                COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.has_attachments,
-                ct.id AS sender_id,
-                (ct.photo IS NOT NULL) AS has_sender_photo
-         FROM messages m
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE m.conversation_id = ?1
-           AND m.is_reaction = FALSE
-           AND (m.date_unix > ?2 OR (m.date_unix = ?2 AND m.id > ?3))
-         ORDER BY m.date_unix ASC, m.id ASC
-         LIMIT ?4",
-    )?;
-
-    let rows: Vec<MessageRow> = stmt
-        .query_map(
-            rusqlite::params![conversation_id, anchor_date, anchor_id, limit],
-            map_message_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
 }
 
 pub enum ExportMessageFilter<'a> {
@@ -817,60 +618,45 @@ pub fn get_group_reaction_highlight_rows(
     Ok(rows)
 }
 
+pub(crate) const NON_PLUGIN_ATTACHMENT: &str =
+    "(a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
+     AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')";
+
 pub fn get_message_attachments(
     conn: &Connection,
     message_ids: &[i64],
-) -> anyhow::Result<std::collections::HashMap<i64, Vec<MessageAttachment>>> {
+) -> anyhow::Result<HashMap<i64, Vec<MessageAttachment>>> {
+    let mut map = HashMap::<i64, Vec<MessageAttachment>>::new();
     if message_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
+        return Ok(map);
     }
 
-    let placeholders: Vec<String> = message_ids.iter().map(|_| "?".to_string()).collect();
-    let sql = format!(
+    let placeholders = vec!["?"; message_ids.len()].join(",");
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, message_id, filename, mime_type, uti, transfer_name, total_bytes, is_sticker,
                 resolved_path, backup_source_path
-         FROM attachments
-         WHERE message_id IN ({})
-           AND (filename IS NULL OR filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (transfer_name IS NULL OR transfer_name NOT LIKE '%.pluginPayloadAttachment')
-         ORDER BY id",
-        placeholders.join(",")
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params: Vec<&dyn rusqlite::types::ToSql> = message_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::types::ToSql)
-        .collect();
-
-    let rows = stmt
-        .query_map(params.as_slice(), |row| {
-            let filename: Option<String> = row.get(2)?;
-            let path = attachment_path(
-                row.get::<_, Option<String>>(8)?.as_deref(),
-                row.get::<_, Option<String>>(9)?.as_deref(),
-                filename.as_deref(),
-            );
-            Ok((
-                row.get::<_, i64>(1)?,
-                MessageAttachment {
-                    id: row.get(0)?,
-                    filename,
-                    file_exists: path.is_some(),
-                    mime_type: row.get(3)?,
-                    uti: row.get(4)?,
-                    transfer_name: row.get(5)?,
-                    total_bytes: row.get(6)?,
-                    is_sticker: row.get::<_, bool>(7).unwrap_or(false),
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut map: std::collections::HashMap<i64, Vec<MessageAttachment>> =
-        std::collections::HashMap::new();
-    for (msg_id, att) in rows {
-        map.entry(msg_id).or_default().push(att);
+         FROM attachments a
+         WHERE message_id IN ({placeholders}) AND {NON_PLUGIN_ATTACHMENT}
+         ORDER BY id"
+    ))?;
+    let mut rows = stmt.query(params_from_iter(message_ids))?;
+    while let Some(row) = rows.next()? {
+        let filename: Option<String> = row.get(2)?;
+        let path = attachment_path(
+            row.get::<_, Option<String>>(8)?.as_deref(),
+            row.get::<_, Option<String>>(9)?.as_deref(),
+            filename.as_deref(),
+        );
+        map.entry(row.get(1)?).or_default().push(MessageAttachment {
+            id: row.get(0)?,
+            filename,
+            file_exists: path.is_some(),
+            mime_type: row.get(3)?,
+            uti: row.get(4)?,
+            transfer_name: row.get(5)?,
+            total_bytes: row.get(6)?,
+            is_sticker: row.get(7).unwrap_or(false),
+        });
     }
     Ok(map)
 }
@@ -878,51 +664,35 @@ pub fn get_message_attachments(
 pub fn get_reactions_for_messages(
     conn: &Connection,
     conversation_id: i64,
-    message_guids: &[String],
-) -> anyhow::Result<std::collections::HashMap<String, Vec<MessageReaction>>> {
+    message_guids: &[&str],
+) -> anyhow::Result<HashMap<String, Vec<MessageReaction>>> {
+    let mut map = HashMap::<String, Vec<MessageReaction>>::new();
     if message_guids.is_empty() {
-        return Ok(std::collections::HashMap::new());
+        return Ok(map);
     }
 
-    let placeholders: Vec<String> = message_guids.iter().map(|_| "?".to_string()).collect();
-    let sql = format!(
-        "SELECT m.associated_message_guid,
-                m.is_from_me,
+    let placeholders = vec!["?"; message_guids.len()].join(",");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.associated_message_guid, m.is_from_me,
                 COALESCE(ct.display_name, ct.handle) AS sender_name,
-                m.reaction_type,
-                m.reaction_emoji
+                m.reaction_type, m.reaction_emoji
          FROM messages m
          LEFT JOIN contacts ct ON ct.id = m.sender_id
          WHERE m.conversation_id = ?1
            AND m.is_reaction = TRUE
-           AND m.associated_message_guid IN ({})
-         ORDER BY m.associated_message_guid, m.date_unix, m.id",
-        placeholders.join(",")
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
+           AND m.associated_message_guid IN ({placeholders})
+         ORDER BY m.associated_message_guid, m.date_unix, m.id"
+    ))?;
     let mut params: Vec<&dyn ToSql> = vec![&conversation_id];
     params.extend(message_guids.iter().map(|guid| guid as &dyn ToSql));
-
-    let rows = stmt
-        .query_map(params.as_slice(), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                MessageReaction {
-                    target_guid: row.get(0)?,
-                    is_from_me: row.get(1)?,
-                    sender_name: row.get(2)?,
-                    reaction_type: row.get(3)?,
-                    reaction_emoji: row.get(4)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut map: std::collections::HashMap<String, Vec<MessageReaction>> =
-        std::collections::HashMap::new();
-    for (guid, reaction) in rows {
-        map.entry(guid).or_default().push(reaction);
+    let mut rows = stmt.query(params.as_slice())?;
+    while let Some(row) = rows.next()? {
+        map.entry(row.get(0)?).or_default().push(MessageReaction {
+            is_from_me: row.get(1)?,
+            sender_name: row.get(2)?,
+            reaction_type: row.get(3)?,
+            reaction_emoji: row.get(4)?,
+        });
     }
     Ok(map)
 }
@@ -1027,16 +797,6 @@ pub struct AttachmentRow {
 }
 
 impl AttachmentRow {
-    pub fn human_size(&self) -> String {
-        match self.total_bytes {
-            Some(b) if b >= 1_073_741_824 => format!("{:.1} GB", b as f64 / 1_073_741_824.0),
-            Some(b) if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
-            Some(b) if b >= 1024 => format!("{:.1} KB", b as f64 / 1024.0),
-            Some(b) => format!("{b} B"),
-            None => "Unknown".to_string(),
-        }
-    }
-
     pub fn display_name(&self) -> &str {
         self.transfer_name
             .as_deref()
@@ -1044,7 +804,7 @@ impl AttachmentRow {
             .unwrap_or("Unnamed")
     }
 
-    pub fn mime_category(&self) -> &str {
+    pub fn mime_category(&self) -> &'static str {
         infer_attachment_category(
             self.mime_type.as_deref(),
             self.filename.as_deref(),
@@ -1063,16 +823,10 @@ impl AttachmentRow {
     }
 
     pub fn date_formatted(&self) -> String {
-        match self.message_date {
-            Some(ts) => {
-                let dt = chrono::DateTime::from_timestamp(ts, 0);
-                match dt {
-                    Some(d) => d.format("%b %d, %Y").to_string(),
-                    None => String::new(),
-                }
-            }
-            None => String::new(),
-        }
+        self.message_date
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|dt| dt.format("%b %d, %Y").to_string())
+            .unwrap_or_default()
     }
 
     pub fn existing_path(&self) -> Option<PathBuf> {
@@ -1113,16 +867,80 @@ fn attachment_path(
     (local != Some(path.as_path()) && path.is_file()).then_some(path)
 }
 
+struct MediaCategory {
+    name: &'static str,
+    extensions: &'static [&'static str],
+    uti_prefixes: &'static [&'static str],
+    uti_exact: &'static [&'static str],
+}
+
+const MEDIA_CATEGORIES: &[MediaCategory] = &[
+    MediaCategory {
+        name: "image",
+        extensions: &[
+            "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "dng", "avif",
+        ],
+        uti_prefixes: &["public.image"],
+        uti_exact: &[
+            "public.heic",
+            "public.heif",
+            "public.jpeg",
+            "public.png",
+            "public.tiff",
+            "public.webp",
+            "com.compuserve.gif",
+            "com.apple.private.auto-loop-gif",
+            "com.apple.raw-image",
+        ],
+    },
+    MediaCategory {
+        name: "video",
+        extensions: &["mov", "mp4", "m4v", "3gp", "avi", "webm"],
+        uti_prefixes: &["public.movie", "public.video"],
+        uti_exact: &[],
+    },
+    MediaCategory {
+        name: "audio",
+        extensions: &["m4a", "mp3", "wav", "aac", "amr", "caf"],
+        uti_prefixes: &["public.audio"],
+        uti_exact: &[],
+    },
+];
+
 fn infer_attachment_category(
     mime_type: Option<&str>,
     filename: Option<&str>,
     transfer_name: Option<&str>,
     uti: Option<&str>,
 ) -> &'static str {
-    media_category_from_mime(mime_type)
-        .or_else(|| media_category_from_extension(filename, transfer_name))
-        .or_else(|| media_category_from_uti(uti))
-        .unwrap_or("other")
+    if let Some((kind, _)) = mime_type.and_then(|mime| mime.trim().split_once('/')) {
+        if let Some(category) = MEDIA_CATEGORIES
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(kind))
+        {
+            return category.name;
+        }
+    }
+    if let Some(ext) =
+        attachment_extension(transfer_name).or_else(|| attachment_extension(filename))
+    {
+        if let Some(category) = MEDIA_CATEGORIES
+            .iter()
+            .find(|c| c.extensions.contains(&ext.as_str()))
+        {
+            return category.name;
+        }
+    }
+    if let Some(uti) = uti {
+        let uti = uti.trim().to_ascii_lowercase();
+        if let Some(category) = MEDIA_CATEGORIES.iter().find(|c| {
+            c.uti_prefixes.iter().any(|prefix| uti.starts_with(prefix))
+                || c.uti_exact.contains(&uti.as_str())
+        }) {
+            return category.name;
+        }
+    }
+    "other"
 }
 
 fn infer_attachment_content_type(
@@ -1170,56 +988,6 @@ fn normalized_media_mime_type(mime_type: &str) -> Option<&'static str> {
             _ => "audio/mpeg",
         }),
         _ => None,
-    }
-}
-
-fn media_category_from_mime(mime_type: Option<&str>) -> Option<&'static str> {
-    match mime_type?.trim().to_ascii_lowercase() {
-        mime if mime.starts_with("image/") => Some("image"),
-        mime if mime.starts_with("video/") => Some("video"),
-        mime if mime.starts_with("audio/") => Some("audio"),
-        _ => None,
-    }
-}
-
-fn media_category_from_extension(
-    filename: Option<&str>,
-    transfer_name: Option<&str>,
-) -> Option<&'static str> {
-    attachment_extension(transfer_name)
-        .or_else(|| attachment_extension(filename))
-        .and_then(|ext| match ext.as_str() {
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "tif" | "tiff" | "dng"
-            | "avif" => Some("image"),
-            "mov" | "mp4" | "m4v" | "3gp" | "avi" | "webm" => Some("video"),
-            "m4a" | "mp3" | "wav" | "aac" | "amr" | "caf" => Some("audio"),
-            _ => None,
-        })
-}
-
-fn media_category_from_uti(uti: Option<&str>) -> Option<&'static str> {
-    let uti = uti?.trim().to_ascii_lowercase();
-    if uti.starts_with("public.image")
-        || matches!(
-            uti.as_str(),
-            "public.heic"
-                | "public.heif"
-                | "public.jpeg"
-                | "public.png"
-                | "public.tiff"
-                | "public.webp"
-                | "com.compuserve.gif"
-                | "com.apple.private.auto-loop-gif"
-                | "com.apple.raw-image"
-        )
-    {
-        Some("image")
-    } else if uti.starts_with("public.movie") || uti.starts_with("public.video") {
-        Some("video")
-    } else if uti.starts_with("public.audio") {
-        Some("audio")
-    } else {
-        None
     }
 }
 
@@ -1276,56 +1044,28 @@ fn attachment_extension(name: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn attachment_category_sql(category: &str) -> String {
-    let image = attachment_category_predicate(
-        "image",
-        &[
-            "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "dng", "avif",
-        ],
-        &["public.image"],
-        &[
-            "public.heic",
-            "public.heif",
-            "public.jpeg",
-            "public.png",
-            "public.tiff",
-            "public.webp",
-            "com.compuserve.gif",
-            "com.apple.private.auto-loop-gif",
-            "com.apple.raw-image",
-        ],
-    );
-    let video = attachment_category_predicate(
-        "video",
-        &["mov", "mp4", "m4v", "3gp", "avi", "webm"],
-        &["public.movie", "public.video"],
-        &[],
-    );
-    let audio = attachment_category_predicate(
-        "audio",
-        &["m4a", "mp3", "wav", "aac", "amr", "caf"],
-        &["public.audio"],
-        &[],
-    );
-
-    match category {
-        "image" => image,
-        "video" => video,
-        "audio" => audio,
-        "other" => format!("NOT (({image}) OR ({video}) OR ({audio}))"),
-        _ => "1 = 1".to_string(),
+    if category == "other" {
+        let media = MEDIA_CATEGORIES
+            .iter()
+            .map(attachment_category_predicate)
+            .collect::<Vec<_>>();
+        return format!("NOT ({})", media.join(" OR "));
     }
+    MEDIA_CATEGORIES
+        .iter()
+        .find(|c| c.name == category)
+        .map(attachment_category_predicate)
+        .unwrap_or_else(|| "1 = 1".to_string())
 }
 
-fn attachment_category_predicate(
-    mime_prefix: &str,
-    extensions: &[&str],
-    uti_prefixes: &[&str],
-    uti_exact: &[&str],
-) -> String {
-    let mime_predicate = format!("LOWER(COALESCE(a.mime_type, '')) LIKE '{mime_prefix}/%'");
-    let extension_predicate = attachment_extension_predicate(extensions);
-    let uti_predicate = attachment_uti_predicate(uti_prefixes, uti_exact);
-    format!("({mime_predicate} OR {extension_predicate} OR {uti_predicate})")
+fn attachment_category_predicate(category: &MediaCategory) -> String {
+    let mime = format!(
+        "LOWER(COALESCE(a.mime_type, '')) LIKE '{}/%'",
+        category.name
+    );
+    let extensions = attachment_extension_predicate(category.extensions);
+    let uti = attachment_uti_predicate(category.uti_prefixes, category.uti_exact);
+    format!("({mime} OR {extensions} OR {uti})")
 }
 
 fn attachment_extension_predicate(extensions: &[&str]) -> String {
@@ -1353,19 +1093,50 @@ fn attachment_uti_predicate(uti_prefixes: &[&str], uti_exact: &[&str]) -> String
     format!("({})", clauses.join(" OR "))
 }
 
-fn attachment_filter(mime: Option<&str>, sync: Option<&str>) -> String {
-    let category = attachment_category_sql(mime.unwrap_or_default());
-    let availability = match sync {
+const ATTACHMENT_SELECT: &str =
+    "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
+            a.file_exists, a.transfer_name, COALESCE(c.display_name, c.guid, 'Unknown'),
+            m.date_unix, c.id, a.ck_sync_state, a.backup_source_path
+     FROM attachments a
+     JOIN messages m ON m.id = a.message_id
+     JOIN conversations c ON c.id = m.conversation_id";
+
+fn map_attachment_row(row: &rusqlite::Row) -> rusqlite::Result<AttachmentRow> {
+    Ok(AttachmentRow {
+        id: row.get(0)?,
+        filename: row.get(1)?,
+        mime_type: row.get(2)?,
+        uti: row.get(3)?,
+        total_bytes: row.get(4)?,
+        resolved_path: row.get(5)?,
+        file_exists: row.get(6)?,
+        transfer_name: row.get(7)?,
+        conversation_name: row.get(8)?,
+        message_date: row.get(9)?,
+        conversation_id: row.get(10)?,
+        ck_sync_state: row.get(11)?,
+        backup_source_path: row.get(12)?,
+    })
+}
+
+fn query_attachments(
+    conn: &Connection,
+    suffix: &str,
+    params: impl Params,
+) -> anyhow::Result<Vec<AttachmentRow>> {
+    let sql = format!("{ATTACHMENT_SELECT} WHERE {NON_PLUGIN_ATTACHMENT} {suffix}");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params, map_attachment_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn attachment_availability(sync: Option<&str>) -> &'static str {
+    match sync {
         Some("local") => "a.file_exists = 1",
         Some("icloud") => "a.ck_sync_state = 1",
         Some("missing") => "a.file_exists = 0",
         _ => "1 = 1",
-    };
-    format!(
-        "WHERE (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
-           AND ({category}) AND {availability}"
-    )
+    }
 }
 
 pub fn list_attachments(
@@ -1375,97 +1146,40 @@ pub fn list_attachments(
     offset: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<AttachmentRow>> {
-    let where_clause = attachment_filter(mime_filter, sync);
-    let sql = format!(
-        "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
-                a.file_exists, a.transfer_name,
-                COALESCE(c.display_name, c.guid, 'Unknown') AS conversation_name,
-                m.date_unix,
-                c.id AS conversation_id,
-                a.ck_sync_state,
-                a.backup_source_path
-         FROM attachments a
-         JOIN messages m ON m.id = a.message_id
-         JOIN conversations c ON c.id = m.conversation_id
-         {where_clause}
-         ORDER BY m.date_unix DESC, m.id DESC, a.id DESC
-         LIMIT ?1 OFFSET ?2"
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([limit, offset], |row| {
-            Ok(AttachmentRow {
-                id: row.get(0)?,
-                filename: row.get(1)?,
-                mime_type: row.get(2)?,
-                uti: row.get(3)?,
-                total_bytes: row.get(4)?,
-                resolved_path: row.get(5)?,
-                file_exists: row.get(6)?,
-                transfer_name: row.get(7)?,
-                conversation_name: row.get(8)?,
-                message_date: row.get(9)?,
-                conversation_id: row.get(10)?,
-                ck_sync_state: row.get(11)?,
-                backup_source_path: row.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+    let category = attachment_category_sql(mime_filter.unwrap_or_default());
+    let availability = attachment_availability(sync);
+    query_attachments(
+        conn,
+        &format!(
+            "AND ({category}) AND {availability}
+                  ORDER BY m.date_unix DESC, m.id DESC, a.id DESC LIMIT ?1 OFFSET ?2"
+        ),
+        [limit, offset],
+    )
 }
 
 pub fn get_attachment(conn: &Connection, id: i64) -> anyhow::Result<Option<AttachmentRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
-                a.file_exists, a.transfer_name,
-                COALESCE(c.display_name, c.guid, 'Unknown') AS conversation_name,
-                m.date_unix,
-                c.id AS conversation_id,
-                a.ck_sync_state,
-                a.backup_source_path
-         FROM attachments a
-         JOIN messages m ON m.id = a.message_id
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE a.id = ?1",
-    )?;
-
-    let row = stmt
-        .query_row([id], |row| {
-            Ok(AttachmentRow {
-                id: row.get(0)?,
-                filename: row.get(1)?,
-                mime_type: row.get(2)?,
-                uti: row.get(3)?,
-                total_bytes: row.get(4)?,
-                resolved_path: row.get(5)?,
-                file_exists: row.get(6)?,
-                transfer_name: row.get(7)?,
-                conversation_name: row.get(8)?,
-                message_date: row.get(9)?,
-                conversation_id: row.get(10)?,
-                ck_sync_state: row.get(11)?,
-                backup_source_path: row.get(12)?,
-            })
-        })
-        .optional()?;
-
-    Ok(row)
+    Ok(conn
+        .query_row(
+            &format!("{ATTACHMENT_SELECT} WHERE a.id = ?1"),
+            [id],
+            map_attachment_row,
+        )
+        .optional()?)
 }
 
 pub fn attachment_counts(
     conn: &Connection,
     sync: Option<&str>,
 ) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
-    let filter = attachment_filter(None, sync);
+    let availability = attachment_availability(sync);
     let image = attachment_category_sql("image");
     let video = attachment_category_sql("video");
     let audio = attachment_category_sql("audio");
     let sql = format!(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE {image}), COUNT(*) FILTER (WHERE {video}),
                 COUNT(*) FILTER (WHERE {audio}), COUNT(*) FILTER (WHERE NOT ({image} OR {video} OR {audio}))
-         FROM attachments a {filter}"
+         FROM attachments a WHERE {NON_PLUGIN_ATTACHMENT} AND {availability}"
     );
     Ok(conn.query_row(&sql, [], |row| {
         Ok((
@@ -1484,99 +1198,32 @@ pub fn conversation_attachments(
     offset: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<AttachmentRow>> {
-    let sql = format!(
-        "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
-                a.file_exists, a.transfer_name,
-                COALESCE(c.display_name, c.guid, 'Unknown') AS conversation_name,
-                m.date_unix,
-                c.id AS conversation_id,
-                a.ck_sync_state,
-                a.backup_source_path
-         FROM attachments a
-         JOIN messages m ON m.id = a.message_id
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE m.conversation_id = ?1
-           AND (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
-         ORDER BY m.date_unix DESC, m.id DESC, a.id DESC
-         LIMIT {limit} OFFSET {offset}"
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([conversation_id], |row| {
-            Ok(AttachmentRow {
-                id: row.get(0)?,
-                filename: row.get(1)?,
-                mime_type: row.get(2)?,
-                uti: row.get(3)?,
-                total_bytes: row.get(4)?,
-                resolved_path: row.get(5)?,
-                file_exists: row.get(6)?,
-                transfer_name: row.get(7)?,
-                conversation_name: row.get(8)?,
-                message_date: row.get(9)?,
-                conversation_id: row.get(10)?,
-                ck_sync_state: row.get(11)?,
-                backup_source_path: row.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+    query_attachments(
+        conn,
+        "AND m.conversation_id = ?1
+         ORDER BY m.date_unix DESC, m.id DESC, a.id DESC LIMIT ?2 OFFSET ?3",
+        [conversation_id, limit, offset],
+    )
 }
 
 pub fn count_conversation_attachments(
     conn: &Connection,
     conversation_id: i64,
 ) -> anyhow::Result<i64> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*)
-         FROM attachments a
+    let sql = format!(
+        "SELECT COUNT(*) FROM attachments a
          JOIN messages m ON m.id = a.message_id
-         WHERE m.conversation_id = ?1
-           AND (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')",
-        [conversation_id],
-        |r| r.get(0),
-    )?;
-    Ok(count)
+         WHERE m.conversation_id = ?1 AND {NON_PLUGIN_ATTACHMENT}"
+    );
+    Ok(conn.query_row(&sql, [conversation_id], |row| row.get(0))?)
 }
 
-pub fn count_missing_attachments(conn: &Connection) -> anyhow::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM attachments 
-         WHERE file_exists = 0
-           AND (filename IS NULL OR filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (transfer_name IS NULL OR transfer_name NOT LIKE '%.pluginPayloadAttachment')",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(Into::into)
-}
-
-pub fn count_missing_icloud_attachments(conn: &Connection) -> anyhow::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM attachments 
-         WHERE file_exists = 0 AND ck_sync_state = 1
-           AND (filename IS NULL OR filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (transfer_name IS NULL OR transfer_name NOT LIKE '%.pluginPayloadAttachment')",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(Into::into)
-}
-
-pub fn count_missing_with_backup(conn: &Connection) -> anyhow::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM attachments 
-         WHERE file_exists = 0 AND backup_source_path IS NOT NULL
-           AND (filename IS NULL OR filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (transfer_name IS NULL OR transfer_name NOT LIKE '%.pluginPayloadAttachment')",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(Into::into)
+pub fn missing_attachment_counts(conn: &Connection) -> anyhow::Result<(i64, i64, i64)> {
+    let sql = format!(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE ck_sync_state = 1), COUNT(backup_source_path)
+         FROM attachments a WHERE a.file_exists = 0 AND {NON_PLUGIN_ATTACHMENT}"
+    );
+    Ok(conn.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
 }
 
 pub fn get_missing_attachments(
@@ -1584,86 +1231,15 @@ pub fn get_missing_attachments(
     offset: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<AttachmentRow>> {
-    let sql = format!(
-        "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
-                a.file_exists, a.transfer_name,
-                COALESCE(c.display_name, c.guid, 'Unknown') AS conversation_name,
-                m.date_unix,
-                c.id AS conversation_id,
-                a.ck_sync_state,
-                a.backup_source_path
-         FROM attachments a
-         JOIN messages m ON m.id = a.message_id
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE a.file_exists = 0
-           AND (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
-         ORDER BY m.date_unix ASC
-         LIMIT {limit} OFFSET {offset}"
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(AttachmentRow {
-                id: row.get(0)?,
-                filename: row.get(1)?,
-                mime_type: row.get(2)?,
-                uti: row.get(3)?,
-                total_bytes: row.get(4)?,
-                resolved_path: row.get(5)?,
-                file_exists: row.get(6)?,
-                transfer_name: row.get(7)?,
-                conversation_name: row.get(8)?,
-                message_date: row.get(9)?,
-                conversation_id: row.get(10)?,
-                ck_sync_state: row.get(11)?,
-                backup_source_path: row.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+    query_attachments(
+        conn,
+        "AND a.file_exists = 0 ORDER BY m.date_unix ASC LIMIT ?1 OFFSET ?2",
+        [limit, offset],
+    )
 }
 
 pub fn all_attachments_for_repair(conn: &Connection) -> anyhow::Result<Vec<AttachmentRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.filename, a.mime_type, a.uti, a.total_bytes, a.resolved_path,
-                a.file_exists, a.transfer_name,
-                COALESCE(c.display_name, c.guid, 'Unknown') AS conversation_name,
-                m.date_unix,
-                c.id AS conversation_id,
-                a.ck_sync_state,
-                a.backup_source_path
-         FROM attachments a
-         JOIN messages m ON m.id = a.message_id
-         JOIN conversations c ON c.id = m.conversation_id
-         WHERE (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
-           AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')",
-    )?;
-
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(AttachmentRow {
-                id: row.get(0)?,
-                filename: row.get(1)?,
-                mime_type: row.get(2)?,
-                uti: row.get(3)?,
-                total_bytes: row.get(4)?,
-                resolved_path: row.get(5)?,
-                file_exists: row.get(6)?,
-                transfer_name: row.get(7)?,
-                conversation_name: row.get(8)?,
-                message_date: row.get(9)?,
-                conversation_id: row.get(10)?,
-                ck_sync_state: row.get(11)?,
-                backup_source_path: row.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(rows)
+    query_attachments(conn, "", [])
 }
 
 pub fn update_attachment_availability(
@@ -2164,6 +1740,10 @@ pub struct ContactPhrase {
     pub first_unix: i64,
 }
 
+pub(crate) fn escape_fts_query(query: &str) -> String {
+    format!("\"{}\"", query.replace('"', "\"\""))
+}
+
 pub fn get_contact_phrases(
     conn: &Connection,
     conversation_id: i64,
@@ -2209,9 +1789,8 @@ pub fn get_contact_phrases(
     while let Some(row) = rows.next()? {
         let phrase: String = row.get(0)?;
         let first_unix: i64 = row.get(2)?;
-        let literal = format!("\"{}\"", phrase.replace('"', "\"\""));
         let elsewhere_count: i64 = elsewhere.query_row(
-            rusqlite::params![literal, conversation_id, phrase],
+            (escape_fts_query(&phrase), conversation_id, &phrase),
             |row| row.get(0),
         )?;
         if elsewhere_count >= 4 {

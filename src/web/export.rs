@@ -7,12 +7,7 @@ use serde::Serialize;
 use crate::db::queries;
 use crate::state::AppState;
 
-fn canonical_conversation_id(conn: &rusqlite::Connection, conversation_id: i64) -> i64 {
-    queries::resolve_canonical_conversation_id(conn, conversation_id)
-        .ok()
-        .flatten()
-        .unwrap_or(conversation_id)
-}
+use super::conversations::canonical_conversation_id;
 
 #[derive(Debug)]
 enum ExportScope {

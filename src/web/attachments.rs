@@ -16,17 +16,18 @@ use tokio_util::io::ReaderStream;
 use crate::db::queries;
 use crate::state::AppState;
 
+fn load_attachment(state: &AppState, id: i64) -> Result<queries::AttachmentRow, StatusCode> {
+    let conn = state.db.lock().unwrap();
+    queries::get_attachment(&conn, id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 pub async fn download(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let attachment = {
-        let conn = state.db.lock().unwrap();
-        queries::get_attachment(&conn, id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    };
-
-    let attachment = attachment.ok_or(StatusCode::NOT_FOUND)?;
-
+    let attachment = load_attachment(&state, id)?;
     let path = attachment.existing_path().ok_or(StatusCode::NOT_FOUND)?;
     let file = File::open(path).await.map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
@@ -38,7 +39,7 @@ pub async fn download(
 
     let content_type = attachment.inferred_content_type();
 
-    let display = attachment.display_name().to_string();
+    let display = attachment.display_name();
     let disposition = format!("attachment; filename=\"{display}\"");
 
     Ok((
@@ -54,40 +55,27 @@ pub async fn preview(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let attachment = {
-        let conn = state.db.lock().unwrap();
-        queries::get_attachment(&conn, id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    };
-
-    let attachment = attachment.ok_or(StatusCode::NOT_FOUND)?;
+    let attachment = load_attachment(&state, id)?;
     let path = attachment.existing_path().ok_or(StatusCode::NOT_FOUND)?;
-    let content_type = attachment.inferred_content_type();
-
-    if attachment.mime_category() == "image" {
-        if should_transcode_image_preview(&attachment) {
-            let data = generate_image_preview(&path, 1800)
+    let (content_type, body) =
+        if attachment.mime_category() == "image" && should_transcode_image_preview(&attachment) {
+            let data = generate_image_preview(&path, 1_800)
                 .await
                 .ok_or(StatusCode::NOT_FOUND)?;
-            return Ok((
-                [
-                    (header::CONTENT_TYPE, "image/jpeg".to_string()),
-                    (header::CONTENT_DISPOSITION, "inline".to_string()),
-                    (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
-                ],
-                Body::from(data),
-            ));
-        }
-    }
-
-    let file = File::open(path).await.map_err(|_| StatusCode::NOT_FOUND)?;
-    let stream = ReaderStream::new(file);
-    let body = Body::from_stream(stream);
+            ("image/jpeg", Body::from(data))
+        } else {
+            let file = File::open(path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+            (
+                attachment.inferred_content_type(),
+                Body::from_stream(ReaderStream::new(file)),
+            )
+        };
 
     Ok((
         [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CONTENT_DISPOSITION, "inline".to_string()),
-            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, "inline"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
         ],
         body,
     ))
@@ -234,11 +222,7 @@ async fn generate_thumbnail(
     key: ThumbnailKey,
     jobs: &Arc<ThumbnailJobs>,
 ) -> ThumbnailResult {
-    let attachment = {
-        let conn = state.db.lock().unwrap();
-        queries::get_attachment(&conn, key.id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    };
-    let attachment = attachment.ok_or(StatusCode::NOT_FOUND)?;
+    let attachment = load_attachment(&state, key.id)?;
     let is_video = match attachment.mime_category() {
         "image" => false,
         "video" => true,

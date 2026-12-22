@@ -3,7 +3,7 @@ use rusqlite::Connection;
 pub const CREATE_CONTACTS: &str = "
 CREATE TABLE IF NOT EXISTS contacts (
     id INTEGER PRIMARY KEY,
-    handle TEXT NOT NULL UNIQUE,
+    handle TEXT NOT NULL,
     display_name TEXT,
     service TEXT,
     person_centric_id TEXT,
@@ -96,7 +96,7 @@ const CREATE_OTHER_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_conversations_recent ON conversations(last_message_date DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id)",
     "CREATE INDEX IF NOT EXISTS idx_attachments_mime ON attachments(mime_type)",
-    "CREATE INDEX IF NOT EXISTS idx_contacts_handle ON contacts(handle)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_handle ON contacts(handle)",
 ];
 
 pub fn create_all_tables(conn: &Connection) -> rusqlite::Result<()> {

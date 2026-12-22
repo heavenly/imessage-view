@@ -12,9 +12,11 @@ use super::conversations::{
     self, canonical_conversation_id, ConversationRow, ConversationShellData, MessagesData,
     MessagesQuery,
 };
-use super::format::{display_initial, format_contact_label, format_contact_value};
+use super::format::{
+    display_initial, format_attachment_size, format_contact_label, format_contact_value,
+};
 
-const ATTACHMENTS_PER_PAGE: u32 = 50;
+const ATTACHMENTS_PER_PAGE: i64 = 50;
 
 #[derive(Deserialize)]
 pub struct ConversationsApiQuery {
@@ -259,7 +261,7 @@ pub struct AttachmentResponse {
     pub id: i64,
     pub display_name: String,
     pub mime_type: Option<String>,
-    pub mime_category: String,
+    pub mime_category: &'static str,
     pub size: String,
     pub file_exists: bool,
     pub conversation_name: Option<String>,
@@ -269,7 +271,7 @@ pub struct AttachmentResponse {
     pub is_video: bool,
     pub is_audio: bool,
     pub has_preview: bool,
-    pub sync_status: String,
+    pub sync_status: &'static str,
     pub preview_url: String,
     pub thumbnail_url: String,
     pub download_url: String,
@@ -302,8 +304,6 @@ pub async fn attachments(
 }
 
 fn attachment_page(state: &AppState, params: AttachmentsApiQuery) -> Json<AttachmentsResponse> {
-    const PER_PAGE: i64 = 50;
-
     let page = params.page.unwrap_or(1).max(1) as i64;
     let filter = params.filter.as_deref().filter(|value| !value.is_empty());
     let conn = state.background_db.lock().unwrap();
@@ -317,9 +317,10 @@ fn attachment_page(state: &AppState, params: AttachmentsApiQuery) -> Json<Attach
         Some("other") => other_count,
         _ => total_count,
     };
-    let total_pages = ((filtered_count + PER_PAGE - 1) / PER_PAGE) as u32;
-    let offset = (page - 1) * PER_PAGE;
-    let rows = queries::list_attachments(&conn, filter, sync, offset, PER_PAGE).unwrap_or_default();
+    let total_pages = ((filtered_count + ATTACHMENTS_PER_PAGE - 1) / ATTACHMENTS_PER_PAGE) as u32;
+    let offset = (page - 1) * ATTACHMENTS_PER_PAGE;
+    let rows = queries::list_attachments(&conn, filter, sync, offset, ATTACHMENTS_PER_PAGE)
+        .unwrap_or_default();
     drop(conn);
     let attachments = rows.into_iter().map(attachment_response).collect();
 
@@ -359,12 +360,13 @@ pub async fn conversation_attachments(
     Query(params): Query<ConversationAttachmentsApiQuery>,
 ) -> Json<ConversationAttachmentsResponse> {
     let page = params.page.unwrap_or(0);
-    let offset = i64::from(page) * i64::from(ATTACHMENTS_PER_PAGE);
-    let limit = (ATTACHMENTS_PER_PAGE + 1) as i64;
+    let offset = i64::from(page) * ATTACHMENTS_PER_PAGE;
+    let limit = ATTACHMENTS_PER_PAGE + 1;
     let conn = state.db.lock().unwrap();
     let conversation_id = canonical_conversation_id(&conn, id);
     let rows = queries::conversation_attachments(&conn, conversation_id, offset, limit)
         .unwrap_or_default();
+    drop(conn);
     let has_more = rows.len() > ATTACHMENTS_PER_PAGE as usize;
     let attachments = rows
         .into_iter()
@@ -394,7 +396,7 @@ pub struct RecoveryAttachmentResponse {
     pub conversation_id: Option<i64>,
     pub date: String,
     pub size: String,
-    pub sync_status: String,
+    pub sync_status: &'static str,
     pub has_backup: bool,
 }
 
@@ -415,31 +417,25 @@ pub async fn recovery(
     State(state): State<AppState>,
     Query(params): Query<RecoveryApiQuery>,
 ) -> Json<RecoveryResponse> {
-    const PER_PAGE: i64 = 50;
-
     let page = params.page.unwrap_or(1).max(1) as i64;
-    let offset = (page - 1) * PER_PAGE;
+    let offset = (page - 1) * ATTACHMENTS_PER_PAGE;
     let conn = state.db.lock().unwrap();
-    let total_missing = queries::count_missing_attachments(&conn).unwrap_or(0);
-    let icloud_count = queries::count_missing_icloud_attachments(&conn).unwrap_or(0);
-    let backup_count = queries::count_missing_with_backup(&conn).unwrap_or(0);
-    let total_pages = ((total_missing + PER_PAGE - 1) / PER_PAGE).max(1);
-    let attachments = queries::get_missing_attachments(&conn, offset, PER_PAGE)
-        .unwrap_or_default()
+    let (total_missing, icloud_count, backup_count) =
+        queries::missing_attachment_counts(&conn).unwrap_or_default();
+    let total_pages = ((total_missing + ATTACHMENTS_PER_PAGE - 1) / ATTACHMENTS_PER_PAGE).max(1);
+    let rows =
+        queries::get_missing_attachments(&conn, offset, ATTACHMENTS_PER_PAGE).unwrap_or_default();
+    drop(conn);
+    let attachments = rows
         .into_iter()
         .map(|row| RecoveryAttachmentResponse {
             id: row.id,
             display_name: row.display_name().to_string(),
-            conversation_name: row.conversation_name.clone(),
-            conversation_id: row.conversation_id,
             date: row.date_formatted(),
-            size: row.human_size(),
-            sync_status: match row.ck_sync_state {
-                0 => "local".to_string(),
-                1 => "icloud".to_string(),
-                2 => "pending".to_string(),
-                _ => "error".to_string(),
-            },
+            conversation_name: row.conversation_name,
+            conversation_id: row.conversation_id,
+            size: format_attachment_size(row.total_bytes, "Unknown"),
+            sync_status: sync_status(row.ck_sync_state),
             has_backup: row.backup_source_path.is_some(),
         })
         .collect();
@@ -552,31 +548,34 @@ fn findmy_display_score(location: &FriendLocation) -> u8 {
     score
 }
 
+fn sync_status(state: i64) -> &'static str {
+    match state {
+        0 => "local",
+        1 => "icloud",
+        2 => "pending",
+        _ => "error",
+    }
+}
+
 fn attachment_response(row: queries::AttachmentRow) -> AttachmentResponse {
-    let mime_category = row.mime_category().to_string();
+    let mime_category = row.mime_category();
     let is_image = mime_category == "image";
     let is_video = mime_category == "video";
-    let is_audio = mime_category == "audio";
     AttachmentResponse {
         id: row.id,
         display_name: row.display_name().to_string(),
-        mime_type: row.mime_type.clone(),
-        mime_category,
-        size: row.human_size(),
-        file_exists: row.is_available(),
-        conversation_name: row.conversation_name.clone(),
-        conversation_id: row.conversation_id,
         date: row.date_formatted(),
+        file_exists: row.is_available(),
+        mime_type: row.mime_type,
+        mime_category,
+        size: format_attachment_size(row.total_bytes, "Unknown"),
+        conversation_name: row.conversation_name,
+        conversation_id: row.conversation_id,
         is_image,
         is_video,
-        is_audio,
+        is_audio: mime_category == "audio",
         has_preview: is_image || is_video,
-        sync_status: match row.ck_sync_state {
-            0 => "local".to_string(),
-            1 => "icloud".to_string(),
-            2 => "pending".to_string(),
-            _ => "error".to_string(),
-        },
+        sync_status: sync_status(row.ck_sync_state),
         preview_url: format!("/attachments/preview/{}", row.id),
         thumbnail_url: format!("/attachments/thumbnail/{}", row.id),
         download_url: format!("/attachments/download/{}", row.id),

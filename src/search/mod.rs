@@ -1,8 +1,7 @@
 use chrono::{Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params_from_iter, types::ToSql, Connection, Row};
-use serde::Serialize;
 
-use crate::db::queries;
+use crate::db::queries::{attachment_category_sql, escape_fts_query, NON_PLUGIN_ATTACHMENT};
 
 const CONVERSATION_NAME: &str = "COALESCE(NULLIF(TRIM(c.display_name), ''), (
     SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(p.display_name), ''), p.handle), ', ')
@@ -12,10 +11,9 @@ const CONVERSATION_NAME: &str = "COALESCE(NULLIF(TRIM(c.display_name), ''), (
 
 const HAS_TYPES: &[&str] = &["image", "video", "audio", "file", "link", "gif", "sticker"];
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct SearchResult {
     pub id: i64,
-    pub body: Option<String>,
     pub highlighted_body: Option<String>,
     pub date_unix: i64,
     pub is_from_me: bool,
@@ -104,15 +102,49 @@ pub fn search(
         return Ok(Vec::new());
     }
 
-    if let Some(body_query) = parsed.body_query.as_deref() {
-        if body_query.chars().count() >= 3 {
-            search_fts(conn, &parsed, limit, offset)
-        } else {
-            search_like(conn, &parsed, limit, offset)
-        }
+    let mut params = Vec::new();
+    let (filters, fts) = search_filters(&parsed, &mut params);
+    let limit = push_param(&mut params, limit as i64);
+    let offset = push_param(&mut params, offset as i64);
+    let sql = if let Some(term) = fts {
+        // Page before highlighting. Repeat MATCH by rowid so highlight() only runs on this page.
+        format!(
+            "WITH page AS MATERIALIZED (
+                 SELECT m.id
+                 FROM messages_fts
+                 CROSS JOIN messages m ON m.id = messages_fts.rowid
+                 WHERE messages_fts MATCH {term} AND {filters}
+                 ORDER BY m.date_unix DESC, m.id DESC
+                 LIMIT {limit} OFFSET {offset}
+             )
+             SELECT m.id, m.date_unix, m.is_from_me, m.conversation_id,
+                    {CONVERSATION_NAME}, ct.display_name, ct.handle,
+                    highlight(messages_fts, 0, char(1), char(2))
+             FROM page
+             CROSS JOIN messages_fts ON messages_fts.rowid = page.id
+             JOIN messages m ON m.id = page.id
+             JOIN conversations c ON c.id = m.conversation_id
+             LEFT JOIN contacts ct ON ct.id = m.sender_id
+             WHERE messages_fts MATCH {term}
+             ORDER BY m.date_unix DESC, m.id DESC"
+        )
     } else {
-        search_filtered(conn, &parsed, limit, offset)
-    }
+        format!(
+            "SELECT m.id, m.date_unix, m.is_from_me, m.conversation_id,
+                    {CONVERSATION_NAME}, ct.display_name, ct.handle,
+                    CASE WHEN m.has_attachments AND COALESCE(TRIM(m.body), '') = ''
+                         THEN 'Attachment' ELSE m.body END
+             FROM messages m
+             JOIN conversations c ON c.id = m.conversation_id
+             LEFT JOIN contacts ct ON ct.id = m.sender_id
+             WHERE {filters}
+             ORDER BY m.date_unix DESC, m.id DESC
+             LIMIT {limit} OFFSET {offset}"
+        )
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(&params), map_search_result_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn search_count(conn: &Connection, query: &str) -> anyhow::Result<usize> {
@@ -121,84 +153,31 @@ pub fn search_count(conn: &Connection, query: &str) -> anyhow::Result<usize> {
         return Ok(0);
     }
 
-    let (sql, params) = if let Some(body_query) = parsed.body_query.as_deref() {
-        if body_query.chars().count() >= 3 {
-            build_fts_count_query(&parsed)
-        } else {
-            build_non_fts_count_query(&parsed, true)
-        }
+    let mut params = Vec::new();
+    let (filters, fts) = search_filters(&parsed, &mut params);
+    let sql = if let Some(term) = fts {
+        format!(
+            "SELECT COUNT(*) FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.rowid
+             WHERE messages_fts MATCH {term} AND {filters}"
+        )
     } else {
-        build_non_fts_count_query(&parsed, false)
+        format!("SELECT COUNT(*) FROM messages m WHERE {filters}")
     };
-
-    let param_refs: Vec<&dyn ToSql> = params.iter().map(|value| value.as_ref()).collect();
-    let count: i64 = conn.query_row(&sql, params_from_iter(param_refs), |row| row.get(0))?;
+    let count: i64 = conn.query_row(&sql, params_from_iter(&params), |row| row.get(0))?;
     Ok(count as usize)
 }
 
-fn search_fts(
-    conn: &Connection,
-    parsed: &ParsedSearchQuery,
-    limit: usize,
-    offset: usize,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let (sql, mut params) = build_fts_search_query(parsed);
-    params.push(Box::new(limit as i64));
-    params.push(Box::new(offset as i64));
-    query_search_results(conn, &sql, params)
-}
-
-fn search_like(
-    conn: &Connection,
-    parsed: &ParsedSearchQuery,
-    limit: usize,
-    offset: usize,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let (sql, mut params) = build_non_fts_search_query(parsed, true);
-    params.push(Box::new(limit as i64));
-    params.push(Box::new(offset as i64));
-    query_search_results(conn, &sql, params)
-}
-
-fn search_filtered(
-    conn: &Connection,
-    parsed: &ParsedSearchQuery,
-    limit: usize,
-    offset: usize,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let (sql, mut params) = build_non_fts_search_query(parsed, false);
-    params.push(Box::new(limit as i64));
-    params.push(Box::new(offset as i64));
-    query_search_results(conn, &sql, params)
-}
-
-fn query_search_results(
-    conn: &Connection,
-    sql: &str,
-    params: Vec<Box<dyn ToSql>>,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let mut stmt = conn.prepare(sql)?;
-    let param_refs: Vec<&dyn ToSql> = params.iter().map(|value| value.as_ref()).collect();
-    let rows = stmt.query_map(params_from_iter(param_refs), map_search_result_row)?;
-
-    let mut results = Vec::new();
-    for row in rows {
-        results.push(row?);
-    }
-    Ok(results)
-}
-
 fn map_search_result_row(row: &Row) -> rusqlite::Result<SearchResult> {
-    let snippet: Option<String> = row.get(8)?;
+    let snippet: Option<String> = row.get(7)?;
     Ok(SearchResult {
         id: row.get(0)?,
-        body: row.get(1)?,
-        date_unix: row.get(2)?,
-        is_from_me: row.get(3)?,
-        conversation_id: row.get(4)?,
-        conversation_name: row.get(5)?,
-        sender_name: row.get(6)?,
-        sender_handle: row.get(7)?,
+        date_unix: row.get(1)?,
+        is_from_me: row.get(2)?,
+        conversation_id: row.get(3)?,
+        conversation_name: row.get(4)?,
+        sender_name: row.get(5)?,
+        sender_handle: row.get(6)?,
         highlighted_body: snippet.map(|text| {
             text.replace('&', "&amp;")
                 .replace('<', "&lt;")
@@ -209,109 +188,20 @@ fn map_search_result_row(row: &Row) -> rusqlite::Result<SearchResult> {
     })
 }
 
-fn build_fts_search_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-    let body_query = escape_fts_query(parsed.body_query.as_deref().unwrap_or_default());
-    let body_placeholder = push_param(&mut params, body_query);
-    let mut filters = String::new();
-    append_common_filters(&mut filters, &mut params, parsed);
-    let limit_placeholder = next_placeholder(params.len() + 1);
-    let offset_placeholder = next_placeholder(params.len() + 2);
-
-    // Drive the page from FTS for rare terms, then repeat MATCH by rowid for highlight().
-    let sql = format!(
-        "WITH page AS MATERIALIZED (
-             SELECT m.id
-             FROM messages_fts
-             CROSS JOIN messages m ON m.id = messages_fts.rowid
-             WHERE messages_fts MATCH {body_placeholder}{filters}
-             ORDER BY m.date_unix DESC, m.id DESC
-             LIMIT {limit_placeholder} OFFSET {offset_placeholder}
-         )
-         SELECT m.id, m.body, m.date_unix, m.is_from_me, m.conversation_id,
-                {CONVERSATION_NAME} AS conversation_name,
-                ct.display_name AS sender_name, ct.handle AS sender_handle,
-                highlight(messages_fts, 0, char(1), char(2)) AS highlighted
-         FROM page
-         CROSS JOIN messages_fts ON messages_fts.rowid = page.id
-         JOIN messages m ON m.id = page.id
-         JOIN conversations c ON c.id = m.conversation_id
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE messages_fts MATCH {body_placeholder}
-         ORDER BY m.date_unix DESC, m.id DESC"
-    );
-    (sql, params)
-}
-
-fn build_non_fts_search_query(
+fn search_filters(
     parsed: &ParsedSearchQuery,
-    include_body_filter: bool,
-) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = format!(
-        "SELECT m.id, m.body, m.date_unix, m.is_from_me, m.conversation_id,
-                {CONVERSATION_NAME} AS conversation_name,
-                ct.display_name AS sender_name, ct.handle AS sender_handle,
-                CASE WHEN m.has_attachments AND COALESCE(TRIM(m.body), '') = ''
-                     THEN 'Attachment' ELSE m.body END AS highlighted
-         FROM messages m
-         JOIN conversations c ON c.id = m.conversation_id
-         LEFT JOIN contacts ct ON ct.id = m.sender_id
-         WHERE 1 = 1",
-    );
-    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-    if include_body_filter {
-        if let Some(body_query) = parsed.body_query.as_deref() {
-            let placeholder = push_param(&mut params, body_query.to_string());
-            sql.push_str(&format!(" AND m.body LIKE '%' || {placeholder} || '%'"));
-        }
-    }
-    append_common_filters(&mut sql, &mut params, parsed);
-    sql.push_str(" ORDER BY m.date_unix DESC, m.id DESC");
-    let limit_placeholder = next_placeholder(params.len() + 1);
-    let offset_placeholder = next_placeholder(params.len() + 2);
-    sql.push_str(&format!(
-        " LIMIT {limit_placeholder} OFFSET {offset_placeholder}"
-    ));
-    (sql, params)
-}
-
-fn build_fts_count_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = String::from(
-        "SELECT COUNT(*)
-         FROM messages_fts
-         JOIN messages m ON m.id = messages_fts.rowid
-         WHERE messages_fts MATCH ",
-    );
-    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-    let body_query = escape_fts_query(parsed.body_query.as_deref().unwrap_or_default());
-    let body_placeholder = push_param(&mut params, body_query);
-    sql.push_str(&body_placeholder);
-    append_common_filters(&mut sql, &mut params, parsed);
-    (sql, params)
-}
-
-fn build_non_fts_count_query(
-    parsed: &ParsedSearchQuery,
-    include_body_filter: bool,
-) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = String::from("SELECT COUNT(*) FROM messages m WHERE 1 = 1");
-    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-    if include_body_filter {
-        if let Some(body_query) = parsed.body_query.as_deref() {
-            let placeholder = push_param(&mut params, body_query.to_string());
-            sql.push_str(&format!(" AND m.body LIKE '%' || {placeholder} || '%'"));
-        }
-    }
-    append_common_filters(&mut sql, &mut params, parsed);
-    (sql, params)
-}
-
-fn append_common_filters(
-    sql: &mut String,
     params: &mut Vec<Box<dyn ToSql>>,
-    parsed: &ParsedSearchQuery,
-) {
-    sql.push_str(" AND m.is_reaction = FALSE");
+) -> (String, Option<String>) {
+    let mut sql = String::from("m.is_reaction = FALSE");
+    let mut fts = None;
+    if let Some(body) = parsed.body_query.as_deref() {
+        if body.chars().count() >= 3 {
+            fts = Some(push_param(params, escape_fts_query(body)));
+        } else {
+            let term = push_param(params, body.to_string());
+            sql.push_str(&format!(" AND m.body LIKE '%' || {term} || '%'"));
+        }
+    }
 
     if let Some(from_filter) = parsed.from_filter.as_deref() {
         if from_filter.trim().eq_ignore_ascii_case("me") {
@@ -345,13 +235,11 @@ fn append_common_filters(
             "gif" => "(a.mime_type LIKE 'image/gif' OR a.transfer_name LIKE '%.gif'
                        OR a.filename LIKE '%.gif' OR a.uti LIKE '%gif')"
                 .to_string(),
-            _ => queries::attachment_category_sql(kind),
+            _ => attachment_category_sql(kind),
         };
         sql.push_str(&format!(
             " AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id
-                 AND (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
-                 AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
-                 AND {predicate})"
+                 AND {NON_PLUGIN_ATTACHMENT} AND {predicate})"
         ));
     }
 
@@ -364,6 +252,8 @@ fn append_common_filters(
         let before_placeholder = push_param(params, before_unix);
         sql.push_str(&format!(" AND m.date_unix < {before_placeholder}"));
     }
+
+    (sql, fts)
 }
 
 fn push_param<T>(params: &mut Vec<Box<dyn ToSql>>, value: T) -> String
@@ -371,11 +261,7 @@ where
     T: ToSql + 'static,
 {
     params.push(Box::new(value));
-    next_placeholder(params.len())
-}
-
-fn next_placeholder(index: usize) -> String {
-    format!("?{index}")
+    format!("?{}", params.len())
 }
 
 fn text_match(field: &str, term: &str, exact: bool) -> String {
@@ -569,10 +455,6 @@ fn normalize_phone(phone: &str) -> String {
     } else {
         digits
     }
-}
-
-fn escape_fts_query(query: &str) -> String {
-    format!("\"{}\"", query.replace('"', "\"\""))
 }
 
 #[cfg(test)]

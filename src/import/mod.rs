@@ -1,3 +1,4 @@
+use anyhow::Context;
 use imessage_database::tables::table::get_connection;
 use std::fs;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ pub fn run_import(force_full: bool) -> anyhow::Result<()> {
     eprintln!("Source: {:?}", source_path);
 
     // One read-only snapshot includes committed WAL rows and keeps attachment joins consistent.
-    let mut source = get_connection(&source_path).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let mut source = get_connection(&source_path).map_err(anyhow::Error::msg)?;
     let snapshot = source.transaction()?;
     snapshot.prepare("SELECT ROWID FROM message")?;
 
@@ -60,11 +61,11 @@ pub fn run_import(force_full: bool) -> anyhow::Result<()> {
     let incremental_rollups = since_rowid.is_some() && db::track_conversation_changes(&port_db)?;
     let message_count =
         messages::import_messages(&snapshot, &mut port_db, contacts_map, since_rowid)
-            .map_err(|_| anyhow::anyhow!("message import failed"))?;
+            .context("message import failed")?;
     eprintln!("Imported {message_count} messages");
 
     let count = attachments::import_attachments(&snapshot, &mut port_db, since_rowid)
-        .map_err(|_| anyhow::anyhow!("attachment import failed"))?;
+        .context("attachment import failed")?;
     snapshot.commit()?;
     eprintln!("Imported {count} attachments");
 

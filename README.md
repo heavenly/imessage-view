@@ -1,146 +1,71 @@
-# imessage-db-port
+# iMessage View
 
-`imessage-db-port` imports data from the macOS Messages database into a local SQLite database and serves a web UI for browsing conversations, searching messages, and recovering attachments.
-
-It is built for local, personal use: import your data once, then explore it in the browser without needing to query the Apple database directly.
-
-## What it does
-
-- Imports conversations, messages, contacts, and attachments from macOS Messages data
-- Builds a local SQLite database at `data/imessage.db`
-- Serves a browser UI for conversation browsing and full-text message search
-- Lets you inspect and download attachments, including image/video previews
-- Includes tools to scan iOS backups and repair missing attachment metadata
+Browse and search your macOS Messages history in a React app. The Rust CLI (`imessage-db-port`) reads `~/Library/Messages/chat.db` without modifying it and imports messages, contacts, conversations, and attachment metadata into `data/imessage.db`. Axum serves the app and its JSON API.
 
 ## Requirements
 
-- macOS with access to your Messages data
-- Rust toolchain installed (`cargo`)
+- macOS with Xcode Command Line Tools and access to your Messages data. If macOS denies access, grant your terminal **Full Disk Access** in **System Settings → Privacy & Security**.
+- Rust and Cargo
+- npm and Node.js 20.x (at least 20.19) or 22.12 and later
 
-The app reads from your local Messages database and writes its own local database in this repo.
+## Quick start
 
-## Quick Start
+**Privacy:** The server listens on `0.0.0.0:3000` without authentication. Other devices that can reach this port can read your messages and attachments. Restrict access to the port before starting the server.
 
-1. Build the project:
-
-```bash
-cargo build
-```
-
-2. Import your iMessage data into the local SQLite database:
+Run these commands from the repository root:
 
 ```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
 cargo run -- import
-```
-
-3. Start the web server:
-
-```bash
 cargo run -- serve
 ```
 
-4. Open the app in your browser:
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The server requires both `data/imessage.db` and `frontend/dist/index.html`. A Rust build alone does not build the React app.
 
-```text
-http://127.0.0.1:3000
-```
+## Using the app
 
-## Common Commands
+- Select a conversation in the sidebar. Scroll up to load older messages.
+- Search in the sidebar. Combine text with filters such as `from:me`, `in:"Family"`, `has:image`, `after:2025-01-01`, and `before:2025-12-31`. Select a result to jump to the message.
+- Open **Conversation info** for insights and attachments from that conversation.
+- Use **Export messages** to download a JSON file for everyone or selected participants. Exports omit reactions and attachment-only messages.
+- Open **•••** in the sidebar for **All attachments** or **Attachment recovery**.
+- Use the sidebar controls to change the theme or open **Find My**. Find My is optional and requires a configured key.
 
-### Import data
+## Refresh the archive
 
-Incremental import:
+Run `cargo run -- import` again to import new messages. To rebuild the local database from scratch, use `cargo run -- import --full`. This drops and recreates the local tables, including attachment recovery metadata.
 
-```bash
-cargo run -- import
-```
+## Recover attachments
 
-Full reimport that drops and recreates tables first:
-
-```bash
-cargo run -- import --full
-```
-
-### Run the web app
+The recovery view lists missing files. Choose the command you need and replace `/path/to/backup` with your iOS backup directory.
 
 ```bash
-cargo run -- serve
-```
-
-The server listens on `0.0.0.0:3000`.
-
-### Scan an iOS backup for missing attachments
-
-```bash
-cargo run -- scan-ios-backup --backup-path <dir>
-```
-
-Copy recovered files into local storage while scanning:
-
-```bash
-cargo run -- scan-ios-backup --backup-path <dir> --copy
-```
-
-### Repair attachment availability metadata
-
-```bash
+# Recheck which attachment files exist locally.
 cargo run -- repair-attachments
+
+# Look for missing files in an iOS backup and record their locations.
+cargo run -- scan-ios-backup --backup-path "/path/to/backup"
+
+# Recheck local files, scan a backup, and copy recovered files.
+cargo run -- repair-attachments --backup-path "/path/to/backup" --copy
 ```
 
-Rescan a backup and optionally copy recovered files:
+Both backup commands accept `--copy`. Without it, the app records backup paths instead of copying files. With it, the app writes recovered files to their resolved local attachment paths, which can be inside `~/Library/Messages/Attachments/`.
+
+## Development
+
+After the initial build and import, keep `cargo run -- serve` running. In a second terminal, start Vite:
 
 ```bash
-cargo run -- repair-attachments --backup-path <dir> --copy
+npm --prefix frontend run dev
 ```
 
-## Using the Web UI
-
-After importing and starting the server, you can:
-
-- Browse conversation threads from the home page
-- Open a conversation and inspect message history
-- Search messages from the search page
-- Browse attachments by type and sync status
-- Preview supported image and video attachments in the browser
-- Open contact insight pages and conversation details
-- Review missing attachments from the recovery page
-
-## Data Location
-
-- Local app database: `data/imessage.db`
-- Static assets: `static/`
-- HTML templates: `templates/`
-
-The original Apple Messages database is not modified by this project. Imports populate the local SQLite database used by the web app.
-
-## Development Commands
-
-Run tests:
+Open [http://localhost:5173](http://localhost:5173). Vite proxies API, photo, attachment, and export requests to Axum on port 3000. After changing `frontend/src/`, run `npm --prefix frontend run build` to update the files served by Axum.
 
 ```bash
+npm --prefix frontend run typecheck
 cargo test
-```
-
-Run lints:
-
-```bash
 cargo clippy
+cargo fmt -- --check
 ```
-
-Format the code:
-
-```bash
-cargo fmt
-```
-
-## Tech Stack
-
-- Rust
-- Axum
-- Askama
-- SQLite via `rusqlite`
-
-## Notes
-
-- Run `import` before `serve`, or the server will fail because `data/imessage.db` does not exist yet.
-- Attachment recovery commands are useful when message records exist but original files are no longer available locally.

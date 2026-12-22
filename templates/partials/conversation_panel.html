@@ -84,7 +84,7 @@
             <div class="im-contact-modal-heading im-export-modal-heading">
                 <p class="im-contact-modal-kicker">Export messages</p>
                 <h2 class="im-contact-modal-name">Download JSON</h2>
-                <p class="im-contact-modal-detail">Exports text messages as a JSON list with <code>text</code> and <code>datetime</code>. Reactions and attachment-only messages are skipped.</p>
+                <p class="im-contact-modal-detail">Exports text messages as a JSON list with <code>author</code>, <code>text</code>, and <code>datetime</code>. Reactions and attachment-only messages are skipped.</p>
             </div>
             <form class="im-export-form" action="/conversations/{{ conversation_id }}/export" method="get" target="im-export-download-frame" onsubmit="closeExportMessagesModal()">
                 <div class="im-export-section">

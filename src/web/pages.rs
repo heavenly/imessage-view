@@ -45,7 +45,8 @@ fn relative_time(unix: i64) -> String {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationRow {
     pub id: i64,
     pub initial: String,

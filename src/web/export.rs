@@ -31,6 +31,7 @@ struct ExportParams {
 
 #[derive(Debug, Serialize)]
 struct ExportedMessage {
+    author: String,
     text: String,
     datetime: String,
 }
@@ -120,6 +121,7 @@ pub async fn export_messages(
     let messages: Vec<ExportedMessage> = rows
         .into_iter()
         .map(|row| ExportedMessage {
+            author: row.author,
             text: row.text,
             datetime: format_export_datetime(row.date_unix),
         })

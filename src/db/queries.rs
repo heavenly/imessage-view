@@ -2,7 +2,7 @@ use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, ToSql};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Serialize)]
 pub struct MessageRow {
@@ -691,6 +691,7 @@ pub enum ExportMessageFilter<'a> {
 
 #[derive(Debug, Serialize)]
 pub struct ExportMessageRow {
+    pub author: String,
     pub text: String,
     pub date_unix: i64,
 }
@@ -701,8 +702,12 @@ pub fn export_messages(
     filter: ExportMessageFilter<'_>,
 ) -> anyhow::Result<Vec<ExportMessageRow>> {
     let mut sql = String::from(
-        "SELECT m.body, m.date_unix
+        "SELECT m.body, m.date_unix,
+                CASE WHEN m.is_from_me THEN 'Me'
+                     ELSE COALESCE(NULLIF(TRIM(ct.display_name), ''), ct.handle, 'Unknown')
+                END AS author
          FROM messages m
+         LEFT JOIN contacts ct ON ct.id = m.sender_id
          WHERE m.conversation_id = ?1
            AND m.is_reaction = FALSE
            AND m.body IS NOT NULL
@@ -760,6 +765,7 @@ pub fn export_messages(
     let rows = stmt
         .query_map(params_ref.as_slice(), |row| {
             Ok(ExportMessageRow {
+                author: row.get(2)?,
                 text: row.get(0)?,
                 date_unix: row.get(1)?,
             })
@@ -1075,15 +1081,23 @@ impl AttachmentRow {
         }
     }
 
-    pub fn existing_path(&self) -> Option<&str> {
-        self.resolved_path
-            .as_deref()
-            .filter(|path| Path::new(path).exists())
-            .or_else(|| {
-                self.backup_source_path
-                    .as_deref()
-                    .filter(|path| Path::new(path).exists())
-            })
+    pub fn existing_path(&self) -> Option<PathBuf> {
+        let local = self.resolved_path.as_deref().map(Path::new);
+        let backup = self.backup_source_path.as_deref().map(Path::new);
+        if let Some(path) = [local, backup].into_iter().flatten().find(|p| p.is_file()) {
+            return Some(path.to_owned());
+        }
+
+        // The absolute path saved at import can refer to a previous home directory.
+        let original = Path::new(self.filename.as_deref()?);
+        let relative = original.strip_prefix("~").unwrap_or(original);
+        if !relative.starts_with("Library/Messages/Attachments")
+            || relative.components().any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        let path = PathBuf::from(std::env::var_os("HOME")?).join(relative);
+        (local != Some(path.as_path()) && path.is_file()).then_some(path)
     }
 
     pub fn is_available(&self) -> bool {
@@ -1253,7 +1267,7 @@ fn attachment_extension(name: Option<&str>) -> Option<String> {
         .map(|ext| ext.to_ascii_lowercase())
 }
 
-fn attachment_category_sql(category: &str) -> String {
+pub(crate) fn attachment_category_sql(category: &str) -> String {
     let image = attachment_category_predicate(
         "image",
         &[
@@ -2669,6 +2683,12 @@ mod tests {
 
         let all = export_messages(&conn, 10, ExportMessageFilter::All).unwrap();
         assert_eq!(export_texts(&all), vec!["mine", "alice", "bob"]);
+        assert_eq!(
+            all.iter()
+                .map(|row| row.author.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Me", "Alice", "Bob"]
+        );
 
         let mine = export_messages(&conn, 10, ExportMessageFilter::Mine).unwrap();
         assert_eq!(export_texts(&mine), vec!["mine"]);

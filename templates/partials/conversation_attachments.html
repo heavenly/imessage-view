@@ -5,7 +5,9 @@
     {% for a in attachments %}
     <div class="attachment-card{% if !a.file_exists %} missing{% endif %}">
         <div class="attachment-preview">
-            {% if a.is_image %}
+            {% if !a.file_exists %}
+            <span class="attachment-name">File unavailable</span>
+            {% else if a.is_image %}
             <a href="javascript:void(0)" onclick="openPreview('{{ a.id }}', 'image', '/attachments/preview/{{ a.id }}', '/attachments/download/{{ a.id }}')" data-id="{{ a.id }}" data-type="image" data-url="/attachments/preview/{{ a.id }}">
                 <img src="/attachments/thumbnail/{{ a.id }}" alt="{{ a.display_name }}" class="attachment-thumbnail" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
                 <span class="fallback-placeholder" style="display:none">📷</span>
@@ -23,16 +25,18 @@
         </div>
         <div class="attachment-info">
             <div class="attachment-name">
-                {% if a.is_image %}
-                <a href="javascript:void(0)" onclick="openPreview('{{ a.id }}', 'image', '/attachments/preview/{{ a.id }}', '/attachments/download/{{ a.id }}')" data-id="{{ a.id }}" data-type="image" data-url="/attachments/preview/{{ a.id }}" {% if !a.file_exists %}class="missing-file"{% endif %}>
+                {% if !a.file_exists %}
+                <span class="missing-file">{{ a.display_name }}</span>
+                {% else if a.is_image %}
+                <a href="javascript:void(0)" onclick="openPreview('{{ a.id }}', 'image', '/attachments/preview/{{ a.id }}', '/attachments/download/{{ a.id }}')" data-id="{{ a.id }}" data-type="image" data-url="/attachments/preview/{{ a.id }}">
                     {{ a.display_name }}
                 </a>
                 {% else if a.mime_category == "video" %}
-                <a href="javascript:void(0)" onclick="openPreview('{{ a.id }}', 'video', '/attachments/preview/{{ a.id }}', '/attachments/download/{{ a.id }}')" data-id="{{ a.id }}" data-type="video" data-url="/attachments/preview/{{ a.id }}" {% if !a.file_exists %}class="missing-file"{% endif %}>
+                <a href="javascript:void(0)" onclick="openPreview('{{ a.id }}', 'video', '/attachments/preview/{{ a.id }}', '/attachments/download/{{ a.id }}')" data-id="{{ a.id }}" data-type="video" data-url="/attachments/preview/{{ a.id }}">
                     {{ a.display_name }}
                 </a>
                 {% else %}
-                <a href="/attachments/download/{{ a.id }}" {% if !a.file_exists %}class="missing-file"{% endif %}>
+                <a href="/attachments/download/{{ a.id }}" download>
                     {{ a.display_name }}
                 </a>
                 {% endif %}
@@ -48,8 +52,8 @@
 
 {% if has_more %}
 <div hx-get="/partials/conversation-attachments?conversation_id={{ conversation_id }}&page={{ page + 1 }}"
-     hx-trigger="revealed"
-     hx-swap="afterend"
+     hx-trigger="intersect root:.im-chat-content threshold:0"
+     hx-swap="outerHTML"
      class="loading-sentinel">
     <p aria-busy="true">Loading more...</p>
 </div>

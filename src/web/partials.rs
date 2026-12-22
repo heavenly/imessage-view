@@ -2,7 +2,7 @@ use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{Html, IntoResponse};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -254,7 +254,8 @@ pub struct GroupReactionHighlightView {
     pub message_id: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupParticipantStatView {
     pub contact_id: Option<i64>,
     pub name: String,
@@ -264,7 +265,8 @@ pub struct GroupParticipantStatView {
     pub has_photo: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportParticipantView {
     pub contact_id: i64,
     pub name: String,
@@ -592,7 +594,8 @@ struct ConversationPanelTemplate {
     export_participants: Vec<ExportParticipantView>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConversationShellData {
     pub conversation_id: i64,
     pub contact_initial: String,
@@ -823,48 +826,63 @@ pub struct MessagesQuery {
     pub after: Option<i64>,
 }
 
-struct MessageView {
-    id: i64,
-    body_html: Option<String>,
-    is_from_me: bool,
-    service: Option<String>,
-    sender_initial: Option<String>,
-    sender_name: Option<String>,
-    has_attachments: bool,
-    time_formatted: String,
-    date_formatted: String,
-    media_attachments: Vec<AttachmentView>,
-    file_attachments: Vec<AttachmentView>,
-    reactions: Vec<ReactionView>,
-    is_sticker_only: bool,
-    is_media_only: bool,
-    sender_id: Option<i64>,
-    has_sender_photo: bool,
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageView {
+    pub id: i64,
+    pub body_html: Option<String>,
+    pub is_from_me: bool,
+    pub service: Option<String>,
+    pub sender_initial: Option<String>,
+    pub sender_name: Option<String>,
+    pub has_attachments: bool,
+    pub time_formatted: String,
+    pub date_formatted: String,
+    pub media_attachments: Vec<AttachmentView>,
+    pub file_attachments: Vec<AttachmentView>,
+    pub reactions: Vec<ReactionView>,
+    pub is_sticker_only: bool,
+    pub is_media_only: bool,
+    pub sender_id: Option<i64>,
+    pub has_sender_photo: bool,
 }
 
-struct MessageGroup {
-    is_from_me: bool,
-    date_separator: Option<String>,
-    messages: Vec<MessageView>,
-    sender_id: Option<i64>,
-    has_sender_photo: bool,
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageGroup {
+    pub is_from_me: bool,
+    pub date_separator: Option<String>,
+    pub messages: Vec<MessageView>,
+    pub sender_id: Option<i64>,
+    pub has_sender_photo: bool,
 }
 
-#[derive(Clone)]
-struct AttachmentView {
-    id: i64,
-    mime_type: Option<String>,
-    transfer_name: Option<String>,
-    total_bytes: Option<i64>,
-    is_sticker: bool,
-    is_image: bool,
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentView {
+    pub id: i64,
+    pub mime_type: Option<String>,
+    pub transfer_name: Option<String>,
+    pub total_bytes: Option<i64>,
+    pub is_sticker: bool,
+    pub is_image: bool,
+    pub is_video: bool,
+    pub is_audio: bool,
+    pub file_exists: bool,
+    pub display_name: String,
+    pub size: String,
+    pub preview_url: String,
+    pub thumbnail_url: String,
+    pub download_url: String,
 }
 
-struct ReactionView {
-    glyph: String,
-    title: String,
-    is_textual: bool,
-    is_haha: bool,
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionView {
+    pub glyph: String,
+    pub title: String,
+    pub is_textual: bool,
+    pub is_haha: bool,
 }
 
 fn escape_html(input: &str) -> String {
@@ -936,6 +954,33 @@ fn linkify_text(input: &str) -> String {
     html
 }
 
+fn attachment_display_name(attachment: &queries::MessageAttachment) -> String {
+    attachment
+        .transfer_name
+        .as_deref()
+        .or(attachment.filename.as_deref())
+        .and_then(|name| name.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Attachment")
+        .to_string()
+}
+
+fn human_attachment_size(bytes: Option<i64>) -> String {
+    let Some(bytes) = bytes else {
+        return String::new();
+    };
+
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1_048_576 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1_073_741_824 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+    }
+}
+
 fn reaction_view(reaction: &queries::MessageReaction) -> Option<ReactionView> {
     let (glyph, title, is_textual) = match reaction.reaction_type {
         2000 => ("❤️", "Loved", false),
@@ -1005,12 +1050,23 @@ struct MessagesPartialTemplate {
 
 const MESSAGES_PER_PAGE: u32 = 50;
 
-pub async fn messages_partial(
-    State(state): State<AppState>,
-    Query(params): Query<MessagesQuery>,
-) -> impl IntoResponse {
-    let conn = state.db.lock().unwrap();
-    let conversation_id = canonical_conversation_id(&conn, params.conversation_id.unwrap_or(0));
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagesData {
+    pub groups: Vec<MessageGroup>,
+    pub conversation_id: i64,
+    pub page: u32,
+    pub has_more: bool,
+    pub is_empty: bool,
+    pub is_group: bool,
+    pub focus_id: Option<i64>,
+    pub has_newer: bool,
+    pub first_message_id: Option<i64>,
+    pub last_message_id: Option<i64>,
+}
+
+pub fn build_messages_data(conn: &rusqlite::Connection, params: &MessagesQuery) -> MessagesData {
+    let conversation_id = canonical_conversation_id(conn, params.conversation_id.unwrap_or(0));
     let is_group: bool = conn
         .query_row(
             "SELECT is_group FROM conversations WHERE id = ?1",
@@ -1086,8 +1142,13 @@ pub async fn messages_partial(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|a| {
-                    let is_image = a.mime_category() == "image";
-                    let mime_type = a.mime_type;
+                    let mime_category = a.mime_category();
+                    let is_image = mime_category == "image";
+                    let is_video = mime_category == "video";
+                    let is_audio = mime_category == "audio";
+                    let mime_type = a.mime_type.clone();
+                    let display_name = attachment_display_name(&a);
+                    let size = human_attachment_size(a.total_bytes);
 
                     AttachmentView {
                         id: a.id,
@@ -1096,6 +1157,14 @@ pub async fn messages_partial(
                         total_bytes: a.total_bytes,
                         is_sticker: a.is_sticker,
                         is_image,
+                        is_video,
+                        is_audio,
+                        file_exists: true,
+                        display_name,
+                        size,
+                        preview_url: format!("/attachments/preview/{}", a.id),
+                        thumbnail_url: format!("/attachments/thumbnail/{}", a.id),
+                        download_url: format!("/attachments/download/{}", a.id),
                     }
                 })
                 .collect();
@@ -1182,7 +1251,7 @@ pub async fn messages_partial(
         }
     }
 
-    let t = MessagesPartialTemplate {
+    MessagesData {
         groups,
         conversation_id,
         page,
@@ -1193,6 +1262,26 @@ pub async fn messages_partial(
         has_newer,
         first_message_id,
         last_message_id,
+    }
+}
+
+pub async fn messages_partial(
+    State(state): State<AppState>,
+    Query(params): Query<MessagesQuery>,
+) -> impl IntoResponse {
+    let conn = state.db.lock().unwrap();
+    let data = build_messages_data(&conn, &params);
+    let t = MessagesPartialTemplate {
+        groups: data.groups,
+        conversation_id: data.conversation_id,
+        page: data.page,
+        has_more: data.has_more,
+        is_empty: data.is_empty,
+        is_group: data.is_group,
+        focus_id: data.focus_id,
+        has_newer: data.has_newer,
+        first_message_id: data.first_message_id,
+        last_message_id: data.last_message_id,
     };
     Html(t.render().unwrap_or_default())
 }
@@ -1331,7 +1420,7 @@ struct ConversationAttachmentsPartialTemplate {
     has_more: bool,
 }
 
-const ATTACHMENTS_PER_PAGE: u32 = 50;
+pub const ATTACHMENTS_PER_PAGE: u32 = 50;
 
 #[derive(Deserialize)]
 pub struct UnifiedSearchQuery {

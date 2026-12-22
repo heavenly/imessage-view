@@ -2,6 +2,16 @@ use chrono::{Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params_from_iter, types::ToSql, Connection, Row};
 use serde::Serialize;
 
+use crate::db::queries;
+
+const CONVERSATION_NAME: &str = "COALESCE(NULLIF(TRIM(c.display_name), ''), (
+    SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(p.display_name), ''), p.handle), ', ')
+    FROM conversation_participants cp JOIN contacts p ON p.id = cp.contact_id
+    WHERE cp.conversation_id = c.id
+))";
+
+const HAS_TYPES: &[&str] = &["image", "video", "audio", "file", "link", "gif", "sticker"];
+
 #[derive(Debug, Serialize)]
 pub struct SearchResult {
     pub id: i64,
@@ -20,6 +30,9 @@ struct ParsedSearchQuery {
     body_query: Option<String>,
     from_filter: Option<String>,
     in_filter: Option<String>,
+    exact_sender: bool,
+    exact_conversation: bool,
+    content_filters: Vec<String>,
     after_unix: Option<i64>,
     before_unix: Option<i64>,
 }
@@ -28,6 +41,7 @@ impl ParsedSearchQuery {
     fn has_filters(&self) -> bool {
         self.from_filter.is_some()
             || self.in_filter.is_some()
+            || !self.content_filters.is_empty()
             || self.after_unix.is_some()
             || self.before_unix.is_some()
     }
@@ -35,6 +49,48 @@ impl ParsedSearchQuery {
     fn is_empty(&self) -> bool {
         self.body_query.is_none() && !self.has_filters()
     }
+}
+
+pub fn suggestions(conn: &Connection, filter: &str, query: &str) -> anyhow::Result<Vec<String>> {
+    let query = query.trim();
+    let mut params = Vec::new();
+    let sql = match filter {
+        "from" => {
+            let condition = sender_condition(&mut params, query, false);
+            format!(
+                "SELECT DISTINCT COALESCE(NULLIF(TRIM(ct.display_name), ''), ct.handle) AS name
+                 FROM contacts ct
+                 WHERE ({condition}) AND EXISTS (
+                     SELECT 1 FROM messages m WHERE m.sender_id = ct.id
+                     AND m.is_from_me = FALSE AND m.is_reaction = FALSE
+                 )
+                 ORDER BY ct.display_name IS NULL, name COLLATE NOCASE LIMIT 8"
+            )
+        }
+        "in" => {
+            let condition = conversation_condition(&mut params, query, false);
+            format!(
+                "SELECT DISTINCT {CONVERSATION_NAME} AS name FROM conversations c
+                 WHERE {condition} ORDER BY c.last_message_date DESC LIMIT 8"
+            )
+        }
+        "has" => {
+            let prefix = query.to_ascii_lowercase();
+            return Ok(HAS_TYPES
+                .iter()
+                .filter(|kind| kind.starts_with(&prefix))
+                .map(|kind| kind.to_string())
+                .collect());
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), |row| row.get(0))?;
+    let mut names = rows.collect::<Result<Vec<String>, _>>()?;
+    if filter == "from" && "me".starts_with(&query.to_ascii_lowercase()) {
+        names.insert(0, "me".to_string());
+    }
+    Ok(names)
 }
 
 pub fn search(
@@ -49,7 +105,7 @@ pub fn search(
     }
 
     if let Some(body_query) = parsed.body_query.as_deref() {
-        if body_query.len() >= 3 {
+        if body_query.chars().count() >= 3 {
             search_fts(conn, &parsed, limit, offset)
         } else {
             search_like(conn, &parsed, limit, offset)
@@ -66,7 +122,7 @@ pub fn search_count(conn: &Connection, query: &str) -> anyhow::Result<usize> {
     }
 
     let (sql, params) = if let Some(body_query) = parsed.body_query.as_deref() {
-        if body_query.len() >= 3 {
+        if body_query.chars().count() >= 3 {
             build_fts_count_query(&parsed)
         } else {
             build_non_fts_count_query(&parsed, true)
@@ -89,7 +145,7 @@ fn search_fts(
     let (sql, mut params) = build_fts_search_query(parsed);
     params.push(Box::new(limit as i64));
     params.push(Box::new(offset as i64));
-    query_search_results(conn, &sql, params, true)
+    query_search_results(conn, &sql, params)
 }
 
 fn search_like(
@@ -101,7 +157,7 @@ fn search_like(
     let (sql, mut params) = build_non_fts_search_query(parsed, true);
     params.push(Box::new(limit as i64));
     params.push(Box::new(offset as i64));
-    query_search_results(conn, &sql, params, false)
+    query_search_results(conn, &sql, params)
 }
 
 fn search_filtered(
@@ -113,20 +169,17 @@ fn search_filtered(
     let (sql, mut params) = build_non_fts_search_query(parsed, false);
     params.push(Box::new(limit as i64));
     params.push(Box::new(offset as i64));
-    query_search_results(conn, &sql, params, false)
+    query_search_results(conn, &sql, params)
 }
 
 fn query_search_results(
     conn: &Connection,
     sql: &str,
     params: Vec<Box<dyn ToSql>>,
-    has_highlight: bool,
 ) -> anyhow::Result<Vec<SearchResult>> {
     let mut stmt = conn.prepare(sql)?;
     let param_refs: Vec<&dyn ToSql> = params.iter().map(|value| value.as_ref()).collect();
-    let rows = stmt.query_map(params_from_iter(param_refs), |row| {
-        map_search_result_row(row, has_highlight)
-    })?;
+    let rows = stmt.query_map(params_from_iter(param_refs), map_search_result_row)?;
 
     let mut results = Vec::new();
     for row in rows {
@@ -135,7 +188,8 @@ fn query_search_results(
     Ok(results)
 }
 
-fn map_search_result_row(row: &Row, has_highlight: bool) -> rusqlite::Result<SearchResult> {
+fn map_search_result_row(row: &Row) -> rusqlite::Result<SearchResult> {
+    let snippet: Option<String> = row.get(8)?;
     Ok(SearchResult {
         id: row.get(0)?,
         body: row.get(1)?,
@@ -145,20 +199,22 @@ fn map_search_result_row(row: &Row, has_highlight: bool) -> rusqlite::Result<Sea
         conversation_name: row.get(5)?,
         sender_name: row.get(6)?,
         sender_handle: row.get(7)?,
-        highlighted_body: if has_highlight {
-            row.get(8)?
-        } else {
-            row.get(1)?
-        },
+        highlighted_body: snippet.map(|text| {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('\u{1}', "<mark>")
+                .replace('\u{2}', "</mark>")
+        }),
     })
 }
 
 fn build_fts_search_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT m.id, m.body, m.date_unix, m.is_from_me, m.conversation_id,
-                c.display_name AS conversation_name,
+                {CONVERSATION_NAME} AS conversation_name,
                 ct.display_name AS sender_name, ct.handle AS sender_handle,
-                highlight(messages_fts, 0, '<mark>', '</mark>') AS highlighted
+                highlight(messages_fts, 0, char(1), char(2)) AS highlighted
          FROM messages_fts
          JOIN messages m ON m.id = messages_fts.rowid
          JOIN conversations c ON c.id = m.conversation_id
@@ -169,7 +225,7 @@ fn build_fts_search_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn To
     let body_query = escape_fts_query(parsed.body_query.as_deref().unwrap_or_default());
     let body_placeholder = push_param(&mut params, body_query);
     sql.push_str(&body_placeholder);
-    append_common_filters(&mut sql, &mut params, parsed, false);
+    append_common_filters(&mut sql, &mut params, parsed);
     sql.push_str(" ORDER BY m.date_unix DESC, m.id DESC");
     let limit_placeholder = next_placeholder(params.len() + 1);
     let offset_placeholder = next_placeholder(params.len() + 2);
@@ -183,10 +239,12 @@ fn build_non_fts_search_query(
     parsed: &ParsedSearchQuery,
     include_body_filter: bool,
 ) -> (String, Vec<Box<dyn ToSql>>) {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT m.id, m.body, m.date_unix, m.is_from_me, m.conversation_id,
-                c.display_name AS conversation_name,
-                ct.display_name AS sender_name, ct.handle AS sender_handle
+                {CONVERSATION_NAME} AS conversation_name,
+                ct.display_name AS sender_name, ct.handle AS sender_handle,
+                CASE WHEN m.has_attachments AND COALESCE(TRIM(m.body), '') = ''
+                     THEN 'Attachment' ELSE m.body END AS highlighted
          FROM messages m
          JOIN conversations c ON c.id = m.conversation_id
          LEFT JOIN contacts ct ON ct.id = m.sender_id
@@ -199,7 +257,7 @@ fn build_non_fts_search_query(
             sql.push_str(&format!(" AND m.body LIKE '%' || {placeholder} || '%'"));
         }
     }
-    append_common_filters(&mut sql, &mut params, parsed, include_body_filter);
+    append_common_filters(&mut sql, &mut params, parsed);
     sql.push_str(" ORDER BY m.date_unix DESC, m.id DESC");
     let limit_placeholder = next_placeholder(params.len() + 1);
     let offset_placeholder = next_placeholder(params.len() + 2);
@@ -222,7 +280,7 @@ fn build_fts_count_query(parsed: &ParsedSearchQuery) -> (String, Vec<Box<dyn ToS
     let body_query = escape_fts_query(parsed.body_query.as_deref().unwrap_or_default());
     let body_placeholder = push_param(&mut params, body_query);
     sql.push_str(&body_placeholder);
-    append_common_filters(&mut sql, &mut params, parsed, false);
+    append_common_filters(&mut sql, &mut params, parsed);
     (sql, params)
 }
 
@@ -244,7 +302,7 @@ fn build_non_fts_count_query(
             sql.push_str(&format!(" AND m.body LIKE '%' || {placeholder} || '%'"));
         }
     }
-    append_common_filters(&mut sql, &mut params, parsed, include_body_filter);
+    append_common_filters(&mut sql, &mut params, parsed);
     (sql, params)
 }
 
@@ -252,44 +310,48 @@ fn append_common_filters(
     sql: &mut String,
     params: &mut Vec<Box<dyn ToSql>>,
     parsed: &ParsedSearchQuery,
-    has_body_like_filter: bool,
 ) {
-    if !has_body_like_filter {
-        sql.push_str(" AND m.is_reaction = FALSE");
-    } else {
-        sql.push_str(" AND m.is_reaction = FALSE");
-    }
+    sql.push_str(" AND m.is_reaction = FALSE");
 
     if let Some(from_filter) = parsed.from_filter.as_deref() {
-        let from_placeholder = push_param(params, like_pattern(from_filter));
-        let mut clauses = vec![
-            format!("LOWER(COALESCE(ct.display_name, '')) LIKE LOWER({from_placeholder})"),
-            format!("LOWER(COALESCE(ct.handle, '')) LIKE LOWER({from_placeholder})"),
-        ];
-
-        let normalized_phone = normalize_phone(from_filter);
-        if !normalized_phone.is_empty() {
-            let phone_placeholder = push_param(params, normalized_phone);
-            clauses.push(format!(
-                "{} LIKE '%' || {} || '%'",
-                normalized_handle_sql("COALESCE(ct.handle, '')"),
-                phone_placeholder
+        if from_filter.trim().eq_ignore_ascii_case("me") {
+            sql.push_str(" AND m.is_from_me = TRUE");
+        } else {
+            let condition = sender_condition(params, from_filter, parsed.exact_sender);
+            sql.push_str(&format!(
+                " AND m.is_from_me = FALSE AND m.sender_id IN (
+                     SELECT ct.id FROM contacts ct WHERE {condition})"
             ));
         }
-
-        if from_filter.trim().eq_ignore_ascii_case("me") {
-            clauses.push("m.is_from_me = TRUE".to_string());
-        }
-
-        sql.push_str(" AND (");
-        sql.push_str(&clauses.join(" OR "));
-        sql.push(')');
     }
 
     if let Some(in_filter) = parsed.in_filter.as_deref() {
-        let in_placeholder = push_param(params, like_pattern(in_filter));
+        let condition = conversation_condition(params, in_filter, parsed.exact_conversation);
         sql.push_str(&format!(
-            " AND LOWER(COALESCE(c.display_name, '')) LIKE LOWER({in_placeholder})"
+            " AND m.conversation_id IN (SELECT c.id FROM conversations c WHERE {condition})"
+        ));
+    }
+
+    for kind in &parsed.content_filters {
+        let predicate = match kind.as_str() {
+            "link" => {
+                sql.push_str(
+                    " AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR m.body LIKE '%www.%')",
+                );
+                continue;
+            }
+            "file" => "1 = 1".to_string(),
+            "sticker" => "a.is_sticker = TRUE".to_string(),
+            "gif" => "(a.mime_type LIKE 'image/gif' OR a.transfer_name LIKE '%.gif'
+                       OR a.filename LIKE '%.gif' OR a.uti LIKE '%gif')"
+                .to_string(),
+            _ => queries::attachment_category_sql(kind),
+        };
+        sql.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id
+                 AND (a.filename IS NULL OR a.filename NOT LIKE '%.pluginPayloadAttachment')
+                 AND (a.transfer_name IS NULL OR a.transfer_name NOT LIKE '%.pluginPayloadAttachment')
+                 AND {predicate})"
         ));
     }
 
@@ -316,8 +378,44 @@ fn next_placeholder(index: usize) -> String {
     format!("?{index}")
 }
 
-fn like_pattern(value: &str) -> String {
-    format!("%{}%", value.trim())
+fn text_match(field: &str, term: &str, exact: bool) -> String {
+    if exact {
+        format!("{field} = {term} COLLATE NOCASE")
+    } else {
+        format!("INSTR(LOWER({field}), LOWER({term}))")
+    }
+}
+
+fn sender_condition(params: &mut Vec<Box<dyn ToSql>>, value: &str, exact: bool) -> String {
+    let term = push_param(params, value.trim().to_string());
+    let mut clauses = vec![
+        text_match("TRIM(ct.display_name)", &term, exact),
+        text_match("ct.handle", &term, exact),
+    ];
+    let phone = normalize_phone(value);
+    if !phone.is_empty() && !value.chars().any(char::is_alphabetic) {
+        let digits = push_param(params, phone);
+        clauses.push(text_match(
+            &normalized_handle_sql("ct.handle"),
+            &digits,
+            exact,
+        ));
+    }
+    clauses.join(" OR ")
+}
+
+fn conversation_condition(params: &mut Vec<Box<dyn ToSql>>, value: &str, exact: bool) -> String {
+    let term = push_param(params, value.trim().to_string());
+    let name = text_match(CONVERSATION_NAME, &term, exact);
+    let handle = text_match("p.handle", &term, exact);
+    format!(
+        "{name} OR (
+            c.is_group = FALSE AND EXISTS (
+                SELECT 1 FROM conversation_participants cp JOIN contacts p ON p.id = cp.contact_id
+                WHERE cp.conversation_id = c.id AND {handle}
+            )
+        )"
+    )
 }
 
 fn normalized_handle_sql(expr: &str) -> String {
@@ -345,14 +443,31 @@ fn parse_search_query(query: &str) -> ParsedSearchQuery {
             continue;
         }
 
+        let quoted = raw_value.starts_with('"') && raw_value.ends_with('"');
         if operator.eq_ignore_ascii_case("from") {
             parsed.from_filter = Some(value);
+            parsed.exact_sender = quoted;
             continue;
         }
 
         if operator.eq_ignore_ascii_case("in") {
             parsed.in_filter = Some(value);
+            parsed.exact_conversation = quoted;
             continue;
+        }
+
+        if operator.eq_ignore_ascii_case("has") {
+            let kind = match value.to_ascii_lowercase().as_str() {
+                "attachment" => "file".to_string(),
+                "sound" => "audio".to_string(),
+                kind => kind.to_string(),
+            };
+            if HAS_TYPES.contains(&kind.as_str()) {
+                if !parsed.content_filters.contains(&kind) {
+                    parsed.content_filters.push(kind);
+                }
+                continue;
+            }
         }
 
         if operator.eq_ignore_ascii_case("after") {
@@ -414,7 +529,7 @@ fn tokenize_query(query: &str) -> Vec<String> {
 fn parse_operator_value(raw_value: &str) -> String {
     let trimmed = raw_value.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        trimmed[1..trimmed.len() - 1].to_string()
+        trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
     } else {
         trimmed.to_string()
     }
@@ -430,8 +545,9 @@ fn parse_before_date(value: &str) -> Option<i64> {
 }
 
 fn parse_supported_date(value: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(value, "%m-%d-%Y")
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .ok()
+        .or_else(|| NaiveDate::parse_from_str(value, "%m-%d-%Y").ok())
         .or_else(|| NaiveDate::parse_from_str(value, "%-m-%-d-%Y").ok())
         .or_else(|| NaiveDate::parse_from_str(value, "%m/%d/%Y").ok())
         .or_else(|| NaiveDate::parse_from_str(value, "%-m/%-d/%Y").ok())

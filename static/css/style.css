@@ -149,6 +149,10 @@ body {
 }
 
 .im-sidebar-header {
+    position: relative;
+    z-index: 2;
+    block-size: auto;
+    min-block-size: 104px;
     padding: 10px 14px 12px;
 }
 
@@ -220,11 +224,13 @@ body {
 }
 
 .im-search-shell {
+    --search-blue: color-mix(in srgb, var(--im-bubble-sent) 72%, var(--im-text-primary));
+    position: relative;
     display: flex;
     align-items: center;
     gap: 7px;
     padding: 0 9px;
-    border-radius: 8px;
+    border-radius: 13px;
     background: var(--im-divider-light);
     border: 1px solid var(--im-divider);
     color: color-mix(in srgb, var(--im-text-secondary) 75%, var(--im-text-primary));
@@ -242,12 +248,110 @@ body {
     font-size: 14px;
 }
 
+.im-search-shell:focus-within {
+    outline-color: var(--im-bubble-sent);
+}
+
+.im-search-editor {
+    display: flex;
+    flex: 1;
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: 4px;
+    padding: 5px 0;
+}
+
+.im-search-editor .im-search {
+    flex: 1 1 68px;
+    min-height: 24px;
+}
+
 .im-search-shell .im-search:focus {
     outline: none;
 }
 
 .im-search-shell .im-search::placeholder {
     color: color-mix(in srgb, var(--im-text-secondary) 75%, var(--im-text-primary));
+}
+
+.im-search-token,
+.im-search-clear {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    border: 0;
+    border-radius: 7px;
+    padding: 2px 6px;
+    background: color-mix(in srgb, var(--im-bubble-sent) 13%, transparent);
+    color: var(--search-blue);
+    font: 13px/20px -apple-system, BlinkMacSystemFont, sans-serif;
+    cursor: pointer;
+}
+
+.im-search-token span,
+.im-search-options span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--im-text-primary);
+}
+
+.im-search-clear {
+    display: none;
+    padding: 0 5px;
+    border-radius: 50%;
+    font-size: 16px;
+    background: var(--im-divider);
+    color: var(--im-text-primary);
+}
+
+.im-search-shell:has(.im-search-token) .im-search-clear {
+    display: inline-flex;
+}
+
+.im-search-token ~ input::-webkit-search-cancel-button {
+    display: none;
+}
+
+.im-search-token:hover,
+.im-search-clear:hover {
+    background: color-mix(in srgb, var(--im-bubble-sent) 24%, transparent);
+}
+
+.im-search-options {
+    position: absolute;
+    z-index: 1;
+    top: calc(100% + 7px);
+    left: -2px;
+    right: -2px;
+    padding: 5px;
+    max-height: min(320px, 50vh);
+    overflow-y: auto;
+    border: 1px solid var(--im-divider);
+    border-radius: 14px;
+    background: var(--im-bg-secondary);
+    box-shadow: 0 8px 28px var(--im-shadow);
+    font-size: 13px;
+}
+
+.im-search-options [role="option"] {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+}
+
+.im-search-options b {
+    min-width: 51px;
+    color: var(--search-blue);
+    font-weight: 600;
+}
+
+.im-search-options [aria-selected="true"] {
+    background: color-mix(in srgb, var(--im-bubble-sent) 16%, transparent);
 }
 
 .im-conversation-list {
@@ -2947,7 +3051,7 @@ body {
 }
 
 .im-search-hit-conversation {
-  color: var(--im-accent);
+  color: color-mix(in srgb, var(--im-bubble-sent) 72%, var(--im-text-primary));
   font-weight: 500;
 }
 
@@ -2971,8 +3075,8 @@ body {
 }
 
 .im-search-hit-snippet mark {
-  background: rgba(197, 75, 153, 0.25);
-  color: inherit;
+  background: rgba(255, 190, 35, 0.3);
+  color: var(--im-text-primary);
   border-radius: 2px;
   padding: 0 1px;
 }
